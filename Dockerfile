@@ -1,21 +1,19 @@
 # syntax=docker/dockerfile:1
 
 FROM rust:1.88-slim AS builder
-RUN apt-get update && apt-get install -y --no-install-recommends musl-tools \
-    && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
 
 COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 
+# Pure-Rust musl targets use rustc's bundled rust-lld + static musl CRT by default,
+# keeping host proc-macros on glibc while producing a fully static binary for FROM scratch.
 RUN arch="$(uname -m)" \
     && target="${arch}-unknown-linux-musl" \
     && rustup target add "$target" \
-    && target_env="$(printf '%s' "$target" | tr 'a-z-' 'A-Z_')" \
-    && export "CARGO_TARGET_${target_env}_LINKER=musl-gcc" \
-    && export "CARGO_TARGET_${target_env}_RUSTFLAGS=-C target-feature=+crt-static" \
     && cargo build --release --locked --target "$target" \
-    && cp "target/${target}/release/tokensink" /tmp/tokensink
+    && cp "target/${target}/release/tokensink" /tmp/tokensink \
+    && ! readelf -l /tmp/tokensink | grep -q INTERP
 
 FROM scratch
 COPY --from=builder /tmp/tokensink /tokensink
