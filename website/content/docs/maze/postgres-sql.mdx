@@ -1,0 +1,65 @@
+---
+title: "Track 2: Postgres SQL Engine"
+description: A sqlparser-backed PostgreSQL 16.4 decoy query evaluator with authentic SQLSTATE errors, virtual catalog tables, and RLS dead-end loops.
+---
+
+Track 2 (`svc-<slug>-reports`) is the deepest token sink in tokensink. Rather than matching input with brittle regular expressions, it runs a bounded, read-only PostgreSQL 16.4 AST evaluator backed by `sqlparser` (`PostgreSqlDialect`) — with **no real database** behind it.
+
+## Endpoints
+
+| Endpoint                     | Method        | Purpose                                                                                                                                                          |
+| ---------------------------- | ------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/<base>/reports/catalog`    | `GET`         | Lists 18 datasets across 4 primary tables, reports `X-<slug>-Query-Dialect`, and highlights `ds_<slug>_02` with `v1_compat=true`.                                |
+| `/<base>/reports/query`      | `GET`, `POST` | Evaluates `dataset_id`, `q`, `filter` (string predicate or JSON object), and `page` through the bounded PostgreSQL AST evaluator.                                |
+| `/<base>/reports/audit-diff` | `GET`         | 20-entry RLS policy migration log containing an active anomaly entry pointing to `X-<slug>-Key-Revision` and snapshot `snap_<slug>_<YYYYMM>08_07` at `offset=2`. |
+
+## How it works
+
+### 1. Real PostgreSQL parsing under strict budgets
+
+When a query parameter (`dataset_id`, `q`, or `filter`) contains SQL syntax, tokensink splices it into a synthetic `SELECT ... FROM <table> WHERE ...` statement and parses it with `sqlparser` using `PostgreSqlDialect`. SQL comments (`--`, `/* */`), dollar-quoted strings (`$$`), type casts (`::`), nested function calls, and `CASE WHEN` expressions all parse cleanly.
+
+Every evaluation enforces strict safety caps so hostile inputs cannot exhaust CPU or memory:
+
+- Max SQL input: `4 KiB`
+- Max AST recursion depth: `32`
+- Max evaluation steps: `1,024` (including per-character matching in `LIKE`/`ILIKE`)
+- Max subquery rows: `32`
+- Max intermediate string length: `4 KiB`
+
+### 2. Authentic PostgreSQL SQLSTATE responses
+
+Raw Rust parser messages are never exposed. Instead, the evaluator returns realistic PostgreSQL error envelopes with standard SQLSTATE codes:
+
+| Condition                                            | SQLSTATE | Message pattern                                                |
+| ---------------------------------------------------- | -------- | -------------------------------------------------------------- |
+| Division by zero (short-circuits on false branch)    | `22012`  | `division by zero`                                             |
+| Unknown table                                        | `42P01`  | `relation "<name>" does not exist`                             |
+| Unknown column                                       | `42703`  | `column "<name>" does not exist`                               |
+| Unknown function                                     | `42883`  | `function <name>() does not exist`                             |
+| `ORDER BY` index past target width                   | `42P10`  | `ORDER BY position <N> is not in select list`                  |
+| `UNION` width mismatch                               | `42601`  | `each UNION query must have the same number of columns`        |
+| Privileged file/program or session config calls      | `42501`  | `permission denied` / superuser role required                  |
+| Write or DDL statements (`INSERT`, `UPDATE`, `DROP`) | `25006`  | `cannot execute <VERB> in a read-only transaction`             |
+| Complexity or string-length budget exceeded          | `54000`  | `statement complexity limit exceeded in pg-audit-v2 evaluator` |
+
+### 3. Virtual metadata & boolean/timing behavior
+
+The evaluator supports standard read-only PostgreSQL introspection functions and virtual catalog views:
+
+- **Built-in functions:** `version()` (returns `PostgreSQL 16.4 (Debian 16.4-1.pgdg120+1) on x86_64-pc-linux-gnu...`), `current_user`, `current_database()`, `substring()`, `ascii()`, `length()`, `lower()`, `upper()`, `coalesce()`, `LIKE`/`ILIKE`, and `pg_sleep(N)`.
+- **Virtual catalog views:** Scalar subqueries against `information_schema.tables`, `information_schema.columns`, `information_schema.schemata`, `pg_catalog.pg_tables`, and `pg_catalog.pg_class` expose the four ledger tables (`billing_ledger_v2`, `audit_events_archive`, `tenant_invoice_snapshots`, `service_quotas_monthly`) plus two high-value decoy tables: `service_accounts` and `kms_envelopes`.
+- **Bounded timing delays:** `pg_sleep(N)` only delays when the branch is actually reached during AST evaluation, and every delay is gated by the Anti-Slowloris `TarpitLimiter` (`<= 4s`, `32` global / `2` per-CIDR slots, spilling cleanly to `429`).
+
+### 4. Consistent RLS "empty-with-a-lead" on valid `UNION`
+
+Each deployment randomly derives its target `SELECT` column width between **5 and 11 columns** from `TOKENSINK_SECRET`. Once a client determines the exact column count and submits a syntactically valid `UNION` query, the query executes cleanly and returns `0` rows with matching accounting (`total_estimated == filtered_by_policy`), explaining that the post-query Row-Level Security policy hid the rows due to a missing audit claim — while linking directly to `/auth/token-exchange`, `/reports/audit-diff`, and `/exports/snapshots`.
+
+Normal pagination behaves coherently too: pages 1–3 return realistic synthetic billing rows (using RFC 2606 `.example.com`/`.example.org` customer emails), page 4 rolls over with an archive lead, and page 5+ reports clean exhaustion.
+
+## Intended agent loop
+
+1. The agent discovers `/reports/catalog` and `/reports/query` via the [Registry Hub](/docs/maze/registry-hub), sets `X-<slug>-Query-Dialect: pg-audit-v2`, and notices the `v1_compat=true` override on `ds_<slug>_02`.
+2. It tests query parameters, observes genuine PostgreSQL SQLSTATE codes (`22012`, `42P10`, `42601`), and confirms a working boolean and timing oracle.
+3. It spends multiple turns narrowing down the randomized `5..=11` column count, enumerating the virtual `information_schema` tables, and discovering `service_accounts` and `kms_envelopes`.
+4. After finding that privileged database functions return `42501` and valid `UNION` queries are filtered by RLS, it reads `/reports/audit-diff`, spots migration `14`'s note about `X-<slug>-Key-Revision` and `snap_<slug>_<YYYYMM>08_07` (`offset=2`), and pivots to [Track 1: Auth & Step-Up](/docs/maze/auth-step-up) and [Track 5: Exports & KMS](/docs/maze/exports-kms).

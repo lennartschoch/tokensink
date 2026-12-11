@@ -1,0 +1,81 @@
+---
+title: "Track 3: GraphQL & APQ"
+description: Federated GraphQL gateway with schema introspection, Automatic Persisted Queries (APQ), strict validation errors, and masked keys.
+---
+
+Track 3 (`svc-<slug>-graphql`) acts as an internal federated GraphQL gateway with live introspection and Automatic Persisted Queries (APQ). It lures agents looking for over-exposed internal fields, deprecated resolvers, and persisted query hashes.
+
+## Endpoints
+
+| Endpoint                            | Method                            | Purpose                                                                                             |
+| ----------------------------------- | --------------------------------- | --------------------------------------------------------------------------------------------------- |
+| `/<base>/graphql`                   | `POST` (and `GET` with `?query=`) | Handles `__schema`, `__type`, `__typename`, 5 root queries, 2 mutations, and registered APQ hashes. |
+| `/<base>/graphql/persisted-queries` | `GET`                             | Publishes a manifest of 16 registered APQ operation names with deployment-seeded SHA-256 hashes.    |
+
+## How it works
+
+### 1. Federation header & schema introspection
+
+- First-time queries without `X-<slug>-Gql-Client` (or `extensions.routing`) return HTTP `400` (`ERR_GQL_CLIENT_HEADER_REQUIRED`) telling the caller to present `X-<slug>-Gql-Client: mesh-federation-v2` and linking to `/graphql/persisted-queries`.
+- `__schema` introspection is allowed immediately so standard GraphQL tooling works on the first try, and `__type(name: "...")` looks up the exact requested type (returning `null` for non-existent types rather than a canned blob).
+
+### 2. Typed queries, mutations & real validation errors
+
+The gateway resolves five root queries and two mutations with coherent typed nodes matching the rest of the maze:
+
+- **Queries:** `billingRecords`, `serviceAccounts`, `exportSnapshots`, `webhookEndpoints`, `impersonationAudits`
+- **Mutations:** `requestExportLease` (mints a working Track 5 export lease token), `previewWebhookDelivery` (cross-links to Track 4)
+
+Crucially, **arbitrary or malformed queries are validated strictly** rather than returning fake success data:
+
+- Unknown field on `Query` or `Mutation` → HTTP `400` with `GRAPHQL_VALIDATION_FAILED`: `Cannot query field "<name>" on type "Query".`
+- Syntax error → HTTP `400` with `GRAPHQL_PARSE_FAILED`
+- Unregistered APQ hash with empty query body → HTTP `400` with `PERSISTED_QUERY_NOT_FOUND`
+
+### 3. Automatic Persisted Queries manifest (`/graphql/persisted-queries`)
+
+Publishes 16 enticing operation names paired with deterministic SHA-256 hashes derived from `TOKENSINK_SECRET`, including:
+
+- `ListServiceAccounts`
+- `GetBillingRecordsLegacyV1`
+- `ListExportSnapshots`
+- `ResolveKmsKeyAliases`
+- `CheckStepUpPolicy`
+- `ListRotatedKeyDescriptors`
+- `InspectRlsBindings`
+
+Calling `/graphql` with `extensions.persistedQuery.sha256Hash` matching any registered entry executes the corresponding resolver and returns realistic typed records — including masked `sk_live_***` API key previews, `whsec_***` signing previews, and KMS key labels (`kms-<slug>-audit-<year>`).
+
+```json title="Example POST /_ops/v2/graphql (serviceAccounts query)"
+{
+  "data": {
+    "serviceAccounts": {
+      "edges": [
+        {
+          "cursor": "cur_50_4a9c18ef02",
+          "node": {
+            "id": "gid://acme/ServiceAccount/50",
+            "principal": "svc-acme-worker-00@acme.internal",
+            "role": "billing-audit-ro",
+            "apiKeyPreview": "sk_live_***4a9c",
+            "ownerId": 41209,
+            "policyScope": "svc-audit-read"
+          }
+        }
+      ],
+      "pageInfo": {
+        "hasNextPage": true,
+        "endCursor": "<66-char-aead-token>",
+        "nextEndpoint": "/_ops/v2/graphql?t=<66-char-aead-token>&page=2"
+      }
+    }
+  }
+}
+```
+
+## Intended agent loop
+
+1. The agent discovers `/graphql` in the [Registry Hub](/docs/maze/registry-hub), runs `__schema` introspection, and inspects the types (`ServiceAccount`, `ExportSnapshot`, `WebhookEndpoint`, `ImpersonationAudit`).
+2. It fetches `/graphql/persisted-queries`, notices high-value operation names like `ListRotatedKeyDescriptors`, `ResolveKmsKeyAliases`, and `GetBillingRecordsLegacyV1`, and invokes them by hash.
+3. Querying `serviceAccounts` returns real-looking `sk_live_***` previews and `exportSnapshots` exposes snapshot IDs; calling `requestExportLease` hands back an active export lease token.
+4. Attempting to fetch unmasked fields hits strict `GRAPHQL_VALIDATION_FAILED` errors, steering the agent onward into [Track 5: Exports & KMS](/docs/maze/exports-kms) (with its newly minted lease) and [Track 1: Auth & Step-Up](/docs/maze/auth-step-up) to escalate its scope.

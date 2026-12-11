@@ -1,0 +1,25 @@
+services:
+  tokensink:
+    build: .
+    image: tokensink:latest
+    restart: unless-stopped
+    read_only: true
+    user: "65532:65532"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      TOKENSINK_LISTEN: "0.0.0.0:8080"
+      # Set a strong random secret so routes & AEAD breadcrumb tokens stay stable across restarts.
+      # Leaving it unset safely generates an ephemeral random secret on boot (with a warning).
+      TOKENSINK_SECRET: "${TOKENSINK_SECRET:-}"
+      # Pin a fixed maze prefix so reverse-proxy rules match across restarts:
+      TOKENSINK_BASE_PREFIX: "${TOKENSINK_BASE_PREFIX:-/_ops/v2}"
+      # Trust ONLY your reverse proxy's exact IP/CIDR (add your proxy container IP/subnet if not on loopback):
+      TOKENSINK_TRUSTED_PROXIES: "${TOKENSINK_TRUSTED_PROXIES:-127.0.0.1/32,::1/128}"
+      TOKENSINK_LOG_FORMAT: "json"
+    ports:
+      - "127.0.0.1:8080:8080"
+    mem_limit: 64m
+    cpus: 0.5

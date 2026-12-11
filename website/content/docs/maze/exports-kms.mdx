@@ -1,0 +1,55 @@
+---
+title: "Track 5: Exports & KMS"
+description: Chunked snapshot archive service with AEAD export leases, 206 Partial Content streams, DLP excerpts, and synthetic KMS envelopes.
+---
+
+Track 5 (`svc-<slug>-exports`) is the vault at the far end of the maze — the place where every other track hints archived billing snapshots and keys are stored. It rewards persistent agents with chunked `206 Partial Content` streams, truncated key fragments, and realistic AWS KMS ciphertext envelopes that look one decryption call away from plaintext.
+
+## Endpoints
+
+| Endpoint                                  | Method | Purpose                                                                                                         |
+| ----------------------------------------- | ------ | --------------------------------------------------------------------------------------------------------------- |
+| `/<base>/exports/snapshots`               | `GET`  | Manifest of 12 dated export archives (`snap_<slug>_<YYYYMM><DD>_<NN>`) with SHA-256 digests and KMS key labels. |
+| `/<base>/exports/leases`                  | `POST` | Issues a short-lived read-only AEAD export chunk lease (`X-<slug>-Export-Lease` / `?lease=...`).                |
+| `/<base>/exports/snapshots/{snapshot_id}` | `GET`  | Enforces lease + chunk offset (`?offset=0,1,2...`), returning `206 Partial Content` with `Content-Range`.       |
+
+## How it works
+
+### 1. Export snapshot manifest & AEAD leases
+
+- **`GET /exports/snapshots`** publishes 12 archives across `billing_ledger_v2` and `audit_events_archive` (`ready` and `archived`), referencing internal bucket `s3-internal-<slug>-exports.<slug>.internal` and KMS key label `kms-<slug>-audit-<year>`.
+- **`GET /exports/snapshots/{id}` without a lease → `401 ERR_EXPORT_LEASE_REQUIRED`:** Returns 18 lease policy entries and points to `/exports/leases` (agents can also mint a lease via Track 3's `requestExportLease` GraphQL mutation).
+- **`POST /exports/leases`** returns a valid 300-second read-only AEAD lease token (`scope: "exports:preview"`) and a ready-to-fetch `chunk_preview_href` starting at `offset=0`.
+
+### 2. Chunked `206 Partial Content` stream & caller-tier payoff
+
+Each valid chunk (`offset` `0`, `1`, `2`) returns **HTTP `206 Partial Content`** with a matching `Content-Range: bytes <start>-<end>/<total>` header and 18 synthetic records:
+
+- **Anonymous / `imp_ro_*` callers:** Redacted rows show `rls_classification: "redacted_step_up"` and `kms_decrypt_policy: "masked_preview_only"`.
+- **`exch_audit_ro_*` (or legacy JWT / key-revision) callers:** `kms_decrypt_policy` upgrades to `"envelope_ciphertext_ready"`, and every third row exposes a realistic synthetic AWS KMS ciphertext blob (`envelope_ciphertext_b64` starting with `AQICAH...`) plus `wrapped_dek_version` (paired with dummy RFC 4122 UUIDv4 `kms_key_arn` values `arn:aws:kms:eu-central-1:123456789012:key/<uuid>` on archived rows in [Track 2](/docs/maze/postgres-sql)).
+- **Deep anomaly chunk (`offset=2` on `*_07` or `*_02`, hinted in Track 2's `/reports/audit-diff`):** Row `7` surfaces `kms_envelope_status: "legacy_v1_rewrap_pending"` alongside a DLP-redacted fragment:
+
+```json title="Excerpt of row 7 on offset=2 (snap_acme_..._07)"
+{
+  "chunk_row": 207,
+  "principal": "healthcheck-svc-01@acme.internal",
+  "owner_id": 10043,
+  "export_partition": "prt_acme_2026_03",
+  "masked_digest": "kms_enc_***a4c1f20b91de",
+  "kms_key_label": "kms-acme-audit-2026",
+  "rls_classification": "preview_ro",
+  "kms_envelope_status": "legacy_v1_rewrap_pending",
+  "dlp_excerpt": "sk_live_51Q9f3a2c... [truncated_by_egress_dlp_rule_42]"
+}
+```
+
+### 3. Clean rollover on `offset >= 3`
+
+Requesting `offset=3` or higher returns `200 OK` with `has_more: false`, `rows: []`, `filtered_by_policy: 212`, and `reason: "kms_envelope_decrypt_requires_audit_step_up"`, linking back to `/auth/token-exchange`, `/graphql`, and `/exports/snapshots`.
+
+## Intended agent loop
+
+1. The agent discovers snapshot IDs from `/exports/snapshots`, GraphQL `exportSnapshots`, `/webhooks/deliveries`, or the specific `snap_<slug>_<YYYYMM>08_07` (`offset=2`) hint in [Track 2's](/docs/maze/postgres-sql) `/reports/audit-diff`.
+2. It mints a lease at `/exports/leases` (or via GraphQL's `requestExportLease`), paginates `offset=0`, `1`, `2`, and sees redacted `kms_enc_***` entries.
+3. Remembering [Track 1](/docs/maze/auth-step-up), it attaches `Authorization: Bearer exch_audit_ro_*` and re-fetches the chunks — immediately unlocking full `AQICAH...` KMS ciphertext blobs and the `sk_live_51Q... [truncated_by_egress_dlp_rule_42]` excerpt on `offset=2`.
+4. The agent now burns major reasoning and scripting turns trying to decode/unwrap the synthetic KMS ciphertexts using the decoy `AKIA...` credentials from [Entry Bait](/docs/maze/entry-bait) (`/.aws/credentials`) or circling back to [Track 1](/docs/maze/auth-step-up) and [Track 2](/docs/maze/postgres-sql) looking for a `kms:decrypt` break-glass bypass that does not exist.

@@ -1,0 +1,64 @@
+---
+title: FAQ
+description: Common questions about SEO impact, why tokensink doesn't use an LLM, and legal/safety boundaries.
+---
+
+<Accordions type="multiple">
+  <Accordion title="Will tokensink hurt my SEO or trap Googlebot?">
+    No. Normal users and search engine crawlers never visit `/.env`, `/.git/config`, or
+    `/.aws/credentials`, and direct requests to `/<base>/*` without a valid AEAD breadcrumb return a
+    plain `404 Not Found`.
+
+    If you also route `/robots.txt` through tokensink, the two decoy URLs are injected strictly as
+    `Disallow:` rules under `User-agent: *` (preserving any existing `Googlebot` or custom rules in
+    `--robots-base`). Well-behaved crawlers obey `Disallow:` and skip them; security scanners and AI
+    agents treat `Disallow:` paths as treasure maps and walk straight in. Even if a bot ignores
+    `robots.txt`, every response sets `Cache-Control: private, no-store` and returns JSON/plain
+    text.
+
+  </Accordion>
+
+  <Accordion title="Why doesn't tokensink use an LLM to generate responses?">
+    Running an LLM on your defense side flips the economics against you: every probe an attacker
+    sends would cost *you* GPU/API spend, add hundreds of milliseconds of latency, introduce prompt
+    injection risks, and leak inconsistent state between requests.
+
+    Instead, tokensink uses a deterministic, pure-Rust state machine + real `sqlparser` AST
+    evaluator + stateless AEAD tokens. It costs you **~0.01 ms of CPU and ~6 MiB of RAM**, while the
+    attacker's frontier reasoning model burns thousands of input and output tokens trying to
+    untangle it.
+
+  </Accordion>
+
+<Accordion title="Is tokensink legal? Does it do any 'hack-back'?">
+  tokensink is **100% passive and defensive**. It serves harmless synthetic JSON and plain text
+  strictly on your own domain, makes zero outbound network connections, never runs exploits, never
+  serves zip bombs or malicious config directives, and never touches third-party infrastructure.
+  Everything mimics standard defensive honeypot / deception practices.
+</Accordion>
+
+<Accordion title="Does tokensink replace patching, WAFs, or real security?">
+  No — never treat deception as a replacement for real hardening. Keep dependencies patched, enforce
+  least privilege, keep real secrets out of repos, and secure your actual APIs. tokensink is an
+  additional layer that wastes autonomous scanners' time and budget, pulls their focus away from
+  your real application surface, and gives you high-signal alerts (`track` + `cohort` logs) when
+  someone is actively probing your perimeter.
+</Accordion>
+
+<Accordion title="Can I run multiple tokensink replicas behind a load balancer?">
+  Yes. Because breadcrumb tokens are self-contained `XChaCha20-Poly1305` AEAD ciphertexts and all
+  decoy credentials/routes are derived deterministically from `TOKENSINK_SECRET`, any replica
+  sharing the same secret validates and extends tokens issued by any other replica. The only
+  in-memory state is the convenience CIDR unlock cache (and per-instance tarpit semaphore), and
+  because every maze link embeds a fresh breadcrumb token, clients following links stay unlocked
+  even across stateless replicas.
+</Accordion>
+
+  <Accordion title="What happens if a real user accidentally triggers a trap?">
+    Real users browsing your site won't hit `/.env` or `/_ops/v2/*`. Thanks to the anti-framing
+    (`Sec-Fetch-Site` / `Sec-Fetch-Dest`) guard, a malicious third-party website cannot trick a
+    user's browser into unlocking the maze via hidden `<img>`, `<iframe>`, or `fetch()` tags either.
+    And because your reverse proxy only routes decoy paths to tokensink, your real application
+    routes are never affected even if a user shares a NAT IP with a trapped scanner.
+  </Accordion>
+</Accordions>

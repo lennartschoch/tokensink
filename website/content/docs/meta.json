@@ -1,0 +1,16 @@
+{
+  "title": "Documentation",
+  "pages": [
+    "---Getting Started---",
+    "index",
+    "installation",
+    "reverse-proxy",
+    "verify",
+    "---The Maze---",
+    "...maze",
+    "---Operations---",
+    "...operations",
+    "---Reference---",
+    "faq"
+  ]
+}

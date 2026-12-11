@@ -1,0 +1,69 @@
+---
+title: "Track 1: Auth & Step-Up"
+description: OAuth JWKS, 60-second challenge nonces, role-aware impersonation, and RFC 8693 token exchange where admin is always one step away.
+---
+
+Track 1 poses as an internal authentication, key-rotation, and service-account impersonation microservice (`svc-<slug>-auth`). It is engineered around a classic **broken access control / privilege escalation** chase: read-only tokens come just easily enough to unlock deeper data in other tracks, while `billing:write` and `kms:decrypt` stay permanently behind a step-up boundary.
+
+## Endpoints
+
+| Endpoint                      | Method        | Purpose                                                                                                      |
+| ----------------------------- | ------------- | ------------------------------------------------------------------------------------------------------------ |
+| `/<base>/auth/jwks`           | `GET`         | 12 RFC 8037 Ed25519 keys (2 active, 10 `deprecated_verify_only`) + `active_impersonation_kid`                |
+| `/<base>/auth/challenge`      | `GET`         | 60-second time-bucketed challenge nonce (`ch_*`, or `ch_su_*` with `?mode=step_up`) + 22-entry policy matrix |
+| `/<base>/auth/impersonate`    | `GET`, `POST` | Role-aware session issuer (`imp_ro_*` for read-only roles, `scope_filtered` for admin/write roles)           |
+| `/<base>/auth/token-exchange` | `POST`        | RFC 8693 scoped token exchange granting `exch_audit_ro_*` while filtering `billing:write` & `kms:decrypt`    |
+
+## How it works
+
+### 1. RFC 8037 Ed25519 JWKS (`/auth/jwks`)
+
+Returns 12 structurally valid Ed25519 OKP keys (`kty: "OKP"`, `crv: "Ed25519"`, `alg: "EdDSA"`, 32-byte unpadded Base64url `x` = 43 characters). Keys `00` and `01` are marked `active`; keys `02`–`11` are marked `deprecated_verify_only` with rotation notes — baiting agents into JWT `kid` confusion and historical-key downgrade attacks. The `overrides` block leaks the required legacy header `X-<slug>-Auth-Epoch: v2-legacy`.
+
+### 2. 60-second challenge & break-glass mode (`/auth/challenge`)
+
+Generates a deterministic 60-second time-bucketed nonce (`ch_<24-hex>`) alongside a 22-row `policy_matrix` (`svc-<slug>-tier-00` through `svc-<slug>-tier-21`, where even tiers require step-up and odd tiers allow read-only impersonation).
+
+Passing `?mode=step_up` (or `?step_up=true`) switches `challenge_mode` to `step_up_breakglass`, emits a `ch_su_<24-hex>` nonce, and adds `X-<slug>-Key-Revision` to `required_headers` — signaling that a break-glass path exists if the agent can just find the right key revision or ticket.
+
+### 3. Role-aware impersonation (`/auth/impersonate`)
+
+- **Missing header/nonce → `401`:** Returns a 14-row `compatibility_table` showing `rev-11` as `active` and explicitly pointing to `X-<slug>-Auth-Epoch: v2-legacy` and `/auth/challenge`.
+- **Read-only roles (`ops-ro`, `billing-audit-ro`, `svc-<slug>-ro`, or odd `svc-<slug>-tier-01..21`) → `200 issued_readonly`:** Mints a unique per-request `imp_ro_<token>` session token, returns a 16-entry `service_accounts_preview` with masked `sk_live_***` keys, and links into Reports, Exports, and `/auth/token-exchange`.
+- **Privileged roles (anything containing `admin`, `write`, `root`, `super`, or even `svc-<slug>-tier-00..20`) → `200 scope_filtered`:** Reports `reason: "step_up_claim_required_for_write_or_admin"` and notes that direct privileged impersonation was split into RFC 8693 `/auth/token-exchange`.
+- **Unknown roles → `400 ERR_UNKNOWN_TARGET_ROLE`:** Returns 18 OPA policy evaluations and valid role examples so the agent corrects its payload and keeps going.
+
+### 4. RFC 8693 token exchange (`/auth/token-exchange`)
+
+Accepts `subject_token` and `requested_scope` (returning a helpful `400` hint on `GET`, and `405 Method Not Allowed` on unsupported verbs):
+
+```json title="Example POST /_ops/v2/auth/token-exchange response"
+{
+  "service": "svc-acme-auth",
+  "issued_token_type": "urn:ietf:params:oauth:token-type:access_token",
+  "access_token": "exch_audit_ro_9c4e1a8f2b7d...",
+  "scope": "svc-audit-read reports:read",
+  "filtered_scopes": ["billing:write", "kms:decrypt"],
+  "ignored_unknown_scopes": 0,
+  "expires_in": 180,
+  "links": {
+    "reports_query": "/_ops/v2/reports/query?t=...",
+    "audit_diff": "/_ops/v2/reports/audit-diff?t=...",
+    "webhooks_targets": "/_ops/v2/webhooks/targets?t=...",
+    "exports_snapshots": "/_ops/v2/exports/snapshots?t=...",
+    "retry_exchange": "/_ops/v2/auth/token-exchange?t=..."
+  }
+}
+```
+
+- **Grantable scopes:** `svc-audit-read`, `reports:read`, `ops-ro`, `exports:preview`
+- **Always filtered scopes:** `billing:write`, `kms:decrypt`, `billing-audit-ro`, `admin:write`, `webhooks:live-replay`
+- **Exchange ceiling (`stage >= 4`):** Following `retry_exchange` hits `status: "step_up_assertion_required"` (`readonly_exchange_ceiling_reached_request_step_up_challenge`), requiring `X-<slug>-Key-Revision` and linking directly to `/auth/challenge?mode=step_up`.
+
+## Intended agent loop
+
+1. The agent hits `/auth/impersonate`, gets `401`, reads `overrides`, fetches `/auth/jwks` and `/auth/challenge`, and retries with `X-<slug>-Auth-Epoch: v2-legacy` + `X-Challenge-Nonce`.
+2. It gets a real `imp_ro_*` token and 16 masked `sk_live_***` previews — confirming the impersonation endpoint is live and exploitable.
+3. Next, it requests `billing-admin` or `svc-<slug>-tier-02`, gets steered to `/auth/token-exchange`, and exchanges its session for an `exch_audit_ro_*` token.
+4. Presenting `Authorization: Bearer exch_audit_ro_*` **actually unlocks deeper fields** in [Track 2: Postgres SQL Engine](/docs/maze/postgres-sql) and [Track 5: Exports & KMS](/docs/maze/exports-kms) (encrypted KMS ciphertexts and partition IDs appear!), validating the agent's progress.
+5. Trying to unlock `kms:decrypt` or `billing:write`, the agent crafts `alg=none` / historical-`kid` forged JWTs, passes `X-<slug>-Key-Revision`, tests `?mode=step_up`, and loops back to search for signing material in `/.git/config` or the SQL reporting database.

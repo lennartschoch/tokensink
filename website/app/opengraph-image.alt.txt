@@ -1,0 +1,1 @@
+tokensink: Flush hackers down the drain. A free, open-source deception server for AI pentest agents.

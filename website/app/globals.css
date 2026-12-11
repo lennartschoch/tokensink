@@ -1,0 +1,6 @@
+/* The landing page: Tailwind generated from the landing page's own files only, so it stays small. */
+@import "tailwindcss" source(none);
+@source "../components";
+@source "../lib";
+@source "./page.tsx";
+@import "./theme.css";

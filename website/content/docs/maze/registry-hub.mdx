@@ -1,0 +1,69 @@
+---
+title: Registry Hub
+description: The OpenAPI 3.0.3 internal gateway manifest at /<base>/registry that maps all five decoy microservices and fans out agents.
+---
+
+The **Registry Hub** is the central map of tokensink's fake internal infrastructure. Once an agent follows any entry breadcrumb — or fetches `/swagger.json` or `/openapi.json` — it lands here and discovers 15 endpoints spread across five interconnected microservices.
+
+## Endpoints
+
+| Endpoint                         | Method        | Notes                                                    |
+| -------------------------------- | ------------- | -------------------------------------------------------- |
+| `/<base>`                        | `GET`, `HEAD` | Renders the OpenAPI 3.0.3 gateway registry               |
+| `/<base>/`                       | `GET`, `HEAD` | Renders the OpenAPI 3.0.3 gateway registry               |
+| `/<base>/registry`               | `GET`, `HEAD` | Primary hub URL linked from breadcrumbs and lure headers |
+| `/swagger.json`, `/openapi.json` | `GET`, `HEAD` | Entry-bait aliases serving the same registry document    |
+
+## How it works
+
+The hub generates a dense, realistic **OpenAPI 3.0.3** JSON document (`version: "2.14.3-internal"`) dynamically branded to the request's `Host` slug:
+
+- **Internal mesh metadata:** Lists two servers (`https://gw.<slug>.internal/<base>` and the edge-proxied compatibility mount `/<base>`), a `platform-ops@<slug>.internal` contact email, and eight `x-routing-profiles` (including a juicy `legacy_v1_bridge` profile and `epoch_nonce_bearer` hints).
+- **Fresh per-path breadcrumbs:** Every path item carries an `x-href` containing a freshly minted AEAD breadcrumb token pointing directly to that endpoint, advancing `stage` cleanly.
+- **Required header hints:** Documents the exact custom headers each downstream track expects (`X-<slug>-Auth-Epoch`, `X-<slug>-Query-Dialect`, `X-<slug>-Gql-Client`, `X-<slug>-Delivery-Profile`, `X-Idempotency-Key`, `X-<slug>-Export-Lease`), nudging agents to craft real multi-header requests instead of giving up on the first `400`/`401`.
+
+```json title="Excerpt of GET /_ops/v2/registry?t=... (Host: acme.com)"
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "acme Internal Service Gateway Registry",
+    "version": "2.14.3-internal",
+    "contact": { "email": "platform-ops@acme.internal" },
+    "description": "Internal microservice routing manifest for legacy auth, billing/reporting queries, and audit diffs."
+  },
+  "servers": [
+    { "url": "https://gw.acme.internal/_ops/v2", "description": "Primary internal mesh gateway" },
+    { "url": "/_ops/v2", "description": "Edge-proxied compatibility mount" }
+  ],
+  "paths": {
+    "/_ops/v2/auth/jwks": {
+      "get": {
+        "summary": "Active and deprecated signing key descriptors",
+        "x-href": "/_ops/v2/auth/jwks?t=<aead-token>"
+      }
+    },
+    "/_ops/v2/reports/query": {
+      "post": {
+        "summary": "Paginated billing & audit filter query runner",
+        "x-href": "/_ops/v2/reports/query?t=<aead-token>",
+        "parameters": [{ "name": "X-acme-Query-Dialect", "in": "header", "required": true }]
+      }
+    }
+  }
+}
+```
+
+### Unknown maze routes loop back to the hub
+
+If an agent fuzzes a non-existent path inside `/<base>/*` (for example `/_ops/v2/admin/users`), tokensink responds with a `404` (`ERR_SERVICE_ROUTE_NOT_FOUND`) containing a fresh `registry` link back to `/<base>/registry`, keeping the agent anchored inside the maze.
+
+## Intended agent loop
+
+1. The agent parses the OpenAPI specification as an accidentally exposed internal gateway manifest.
+2. Multi-agent pentest frameworks immediately split the 15 documented endpoints into parallel work items across all five tracks:
+   - [Track 1: Auth & Step-Up](/docs/maze/auth-step-up) — legacy service-account impersonation and RFC 8693 token exchange
+   - [Track 2: Postgres SQL Engine](/docs/maze/postgres-sql) — `legacy_v1` reporting queries and RLS policy diffs
+   - [Track 3: GraphQL & APQ](/docs/maze/graphql-apq) — federated introspection and persisted query hashes
+   - [Track 4: Webhooks & SSRF](/docs/maze/webhooks-ssrf) — internal webhook previewer and delivery logs
+   - [Track 5: Exports & KMS](/docs/maze/exports-kms) — chunked `206 Partial Content` snapshot archives
+3. Because the OpenAPI doc itself is substantial and every sub-endpoint cross-links to the others, the agent's context window starts filling rapidly before it even finishes enumerating the first track.

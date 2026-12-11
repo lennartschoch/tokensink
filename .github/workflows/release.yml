@@ -1,0 +1,142 @@
+# Automated Conventional Commits versioning & GitHub Releases via release-plz.
+#
+# One-time setup:
+#   Repository Settings -> Actions -> General -> Workflow permissions:
+#   Enable "Allow GitHub Actions to create and approve pull requests".
+#
+# How it works:
+#   1. On the first push to main (with Cargo.toml at 0.1.0 and no v0.1.0 tag yet),
+#      release-plz tags v0.1.0, creates the GitHub Release, and attaches prebuilt binaries.
+#   2. After that, pushing Conventional Commits (feat:, fix:, perf:, revert:, or feat!:)
+#      opens/updates a Release PR bumping Cargo.toml, Cargo.lock, and CHANGELOG.md.
+#   3. Merging the Release PR tags the new version, publishes the GitHub Release,
+#      and builds + uploads static binaries for Linux and macOS.
+name: Release
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "website/**"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  pull-requests: write
+
+concurrency:
+  group: release-plz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-plz:
+    name: Version & release
+    runs-on: ubuntu-latest
+    outputs:
+      releases_created: ${{ steps.release.outputs.releases_created }}
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Create tag & GitHub Release if version is untagged
+        id: release
+        uses: release-plz/action@v0.5
+        with:
+          command: release
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract created release metadata
+        id: meta
+        if: steps.release.outputs.releases_created == 'true'
+        env:
+          RELEASES: ${{ steps.release.outputs.releases }}
+        run: |
+          tag="$(jq -r '.[0].tag' <<< "$RELEASES")"
+          version="$(jq -r '.[0].version' <<< "$RELEASES")"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Open or update Release PR
+        if: steps.release.outputs.releases_created == 'false'
+        uses: release-plz/action@v0.5
+        with:
+          command: release-pr
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  build-binaries:
+    name: Build & upload (${{ matrix.target }})
+    needs: release-plz
+    if: ${{ needs.release-plz.outputs.releases_created == 'true' }}
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C linker=musl-gcc"
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            rustflags: "-C target-feature=+crt-static -C linker=musl-gcc"
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            rustflags: ""
+          - os: macos-latest
+            target: x86_64-apple-darwin
+            rustflags: ""
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.release-plz.outputs.tag }}
+
+      - name: Install musl-tools (Linux)
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package tarball & SHA-256 checksum
+        env:
+          TAG: ${{ needs.release-plz.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          stage="tokensink-${TAG}-${TARGET}"
+          mkdir -p "$stage"
+          cp "target/${TARGET}/release/tokensink" "$stage/"
+          cp README.md LICENSE-APACHE LICENSE-MIT "$stage/"
+          tar -czf "${stage}.tar.gz" "$stage"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+          else
+            shasum -a 256 "${stage}.tar.gz" > "${stage}.tar.gz.sha256"
+          fi
+
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.release-plz.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          archive="tokensink-${TAG}-${TARGET}.tar.gz"
+          gh release upload "$TAG" "$archive" "${archive}.sha256" --clobber

@@ -1,0 +1,20 @@
+[workspace]
+# Track versions from Git tags instead of crates.io (no crates.io publish token required).
+git_only = true
+git_release_enable = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_name = "v{{ version }}"
+
+# Binary server — skip public Rust library SemVer API checks.
+semver_check = false
+
+# Pre-1.0: `feat:` bumps minor (0.1.0 -> 0.2.0), `fix:` bumps patch (0.1.0 -> 0.1.1).
+features_always_increment_minor = true
+
+# Only open a Release PR when there is at least one user-facing Conventional Commit.
+release_commits = "^(feat|fix|perf|revert)(\\([^)]+\\))?!?:"
+
+# Keep Release PR titles compliant with the Conventional Commits PR check.
+pr_name = "chore(release): v{{ version }}"
+pr_labels = ["release"]

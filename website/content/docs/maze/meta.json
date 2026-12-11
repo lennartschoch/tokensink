@@ -1,0 +1,14 @@
+{
+  "title": "The Maze",
+  "pages": [
+    "invisible-lock",
+    "entry-bait",
+    "react2shell",
+    "registry-hub",
+    "auth-step-up",
+    "postgres-sql",
+    "graphql-apq",
+    "webhooks-ssrf",
+    "exports-kms"
+  ]
+}

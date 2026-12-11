@@ -1,0 +1,90 @@
+/* Design tokens and utilities shared by the landing page and the docs. */
+
+@theme {
+  --breakpoint-md: 47.5rem; /* 760px */
+  --breakpoint-lg: 60rem; /* 960px: the film goes full-screen with the text beside it */
+
+  --color-paper: #ffffff;
+  --color-ink: #0b0b0c;
+  --color-graphite: #5a5d63;
+  --color-mist: #a9acb2;
+  --color-line: #26272a;
+  --color-threat: #e0241f;
+  --color-signal: #1fd16b;
+
+  --animate-wheel: wheel 1.6s ease-in-out infinite;
+  @keyframes wheel {
+    0% {
+      transform: translateY(0);
+      opacity: 0;
+    }
+    25% {
+      opacity: 1;
+    }
+    70% {
+      transform: translateY(9px);
+      opacity: 0;
+    }
+    100% {
+      opacity: 0;
+    }
+  }
+}
+
+@theme inline {
+  --font-sans: var(--font-geist), "Helvetica Neue", Arial, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
+  --font-display: var(--font-unbounded), "Helvetica Neue", Arial, sans-serif;
+}
+
+@layer base {
+  * {
+    min-width: 0;
+  }
+  html {
+    scroll-behavior: smooth;
+    @media (prefers-reduced-motion: reduce) {
+      scroll-behavior: auto;
+    }
+  }
+  body {
+    @apply overflow-x-clip bg-paper font-sans text-[15px] leading-[1.55] text-ink antialiased;
+  }
+  :focus-visible {
+    outline: 2px solid currentColor;
+    outline-offset: 3px;
+  }
+}
+
+/* page container */
+@utility wrap {
+  width: 100%;
+  max-width: 1360px;
+  margin-inline: auto;
+  padding-inline: 20px;
+  @variant md {
+    padding-inline: 40px;
+  }
+}
+
+/* small uppercase labels */
+@utility mono {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+/* keeps text legible over the 3D scenes */
+@utility halo-light {
+  text-shadow:
+    0 0 22px var(--color-paper),
+    0 0 8px var(--color-paper),
+    0 0 2px var(--color-paper);
+}
+@utility halo-dark {
+  text-shadow:
+    0 0 28px var(--color-ink),
+    0 0 12px var(--color-ink),
+    0 0 4px var(--color-ink);
+}

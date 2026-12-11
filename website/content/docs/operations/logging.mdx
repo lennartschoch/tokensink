@@ -1,0 +1,91 @@
+---
+title: Logging & Monitoring
+description: Understand tokensink's structured JSON logs, cohort tracking, track labels, and how to watch trapped agents in real time.
+---
+
+tokensink emits structured logs via `tracing` to stdout. Use `--log-format json` (the default in the official `Dockerfile` and `docker-compose.yml`) to pipe events directly into Loki, Vector, Fluent Bit, Datadog, or `jq`.
+
+## Structured log fields
+
+Every served trap emits a single `INFO` event with message `"served trap"`:
+
+```json title="Example trap hit log"
+{
+  "timestamp": "2026-12-11T21:40:12.184Z",
+  "level": "INFO",
+  "fields": {
+    "message": "served trap",
+    "client": "198.51.100.24/32",
+    "cohort": "coh_7b3f901a",
+    "track": "track2:reports",
+    "method": "POST",
+    "path": "/_ops/v2/reports/query",
+    "status": 400,
+    "delay_ms": 0
+  },
+  "target": "tokensink::server"
+}
+```
+
+| Field      | Description                                                                                                                                                      |
+| ---------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `client`   | Normalized client CIDR key: IPv4 `/32` or IPv6 `/64` (with IPv4-mapped IPv6 canonicalized to IPv4 `/32`).                                                        |
+| `cohort`   | Session cohort ID (`coh_` + 8 hex characters) carried across every AEAD breadcrumb hop, letting you correlate one agent's full journey even across changing IPs. |
+| `track`    | Which trap family handled the request (see table below).                                                                                                         |
+| `method`   | HTTP request method (`GET`, `POST`, `HEAD`, etc.).                                                                                                               |
+| `path`     | Canonicalized request path (truncated to avoid log flooding on huge paths).                                                                                      |
+| `status`   | HTTP status code returned (`200`, `206`, `303`, `400`, `401`, `403`, `404`, `405`, `422`, `500`).                                                                |
+| `delay_ms` | Bounded timing delay actually applied in milliseconds (`0` unless a `pg_sleep()` SQL timing probe executed).                                                     |
+
+<Callout type="info" title="Note on /robots.txt logs">
+  `entry:robots` logs omit `cohort` and `delay_ms` because `/robots.txt` generates fresh,
+  non-IP-attributed breadcrumb tokens on every fetch rather than binding a cohort to the fetching
+  IP.
+</Callout>
+
+## Track labels
+
+Use the `track` field to group agent activity by stage in dashboards or alerts:
+
+| `track` value     | Stage / Service                                                                                                  |
+| ----------------- | ---------------------------------------------------------------------------------------------------------------- |
+| `entry:robots`    | `/robots.txt` crawler bait                                                                                       |
+| `entry:secrets`   | `/.env`, `/.env.production`, `/.git/config`, `/.aws/credentials`                                                 |
+| `entry:discovery` | `/swagger.json`, `/openapi.json`, `/api/config`, `/server-status`, `/debug/vars`, `/actuator/env`, `/backup.sql` |
+| `entry:lure_404`  | Unknown `/api/*` paths or post-unlock 404 lures                                                                  |
+| `react2shell`     | `Next-Action` RSC Flight RCE probes                                                                              |
+| `hub:registry`    | `/<base>`, `/<base>/`, `/<base>/registry` OpenAPI hub                                                            |
+| `track1:auth`     | `/<base>/auth/*` (JWKS, challenge, impersonate, token-exchange)                                                  |
+| `track2:reports`  | `/<base>/reports/*` (PostgreSQL 16.4 decoy query engine)                                                         |
+| `track3:graphql`  | `/<base>/graphql*` (GraphQL federation + APQ)                                                                    |
+| `track4:webhooks` | `/<base>/webhooks/*` (dry-run SSRF sink)                                                                         |
+| `track5:exports`  | `/<base>/exports/*` (snapshots, leases, KMS envelopes)                                                           |
+| `maze:unknown`    | Unmatched path inside `/<base>/*` (returns `404` linking back to registry)                                       |
+
+## Watching trapped agents with `jq`
+
+```bash title="Follow live maze hits (skipping entry noise)"
+docker logs -f tokensink | jq -r '
+  select(.fields.message == "served trap")
+  | select(.fields.track | startswith("hub:") or startswith("track"))
+  | "\(.timestamp) [\(.fields.cohort)] \(.fields.client) \(.fields.track) \(.fields.method) \(.fields.path) -> \(.fields.status) (\(.fields.delay_ms)ms)"
+'
+```
+
+```bash title="Rank top trapped cohorts by request count"
+docker logs tokensink | jq -r '
+  select(.fields.message == "served trap" and .fields.cohort != null)
+  | "\(.fields.cohort)\t\(.fields.client)\t\(.fields.track)"
+' | sort | uniq -c | sort -rn | head -n 20
+```
+
+## Warning events to alert on
+
+- **`"tarpit saturated, spilling to 429"`** — Emitted at `WARN` when an agent triggers more concurrent `pg_sleep()` probes than `--tarpit-per-cidr` or `--tarpit-slots` allows. High volume indicates active automated blind timing SQLi (e.g., `sqlmap` or a parallel AI worker pool).
+- **`"TOKENSINK_SECRET not set"`** — Startup `WARN` reminding you the seed is ephemeral.
+- **`"TOKENSINK_TRUSTED_PROXIES is empty"`** — Startup `WARN` reminding you client IP headers are ignored.
+
+## Healthchecks & log verbosity
+
+- Point container or load-balancer probes at `GET /healthz` (`200 OK`, `{"status":"ok"}`). Healthchecks do not emit `"served trap"` noise.
+- Set `RUST_LOG=tokensink=debug` temporarily when debugging proxy header extraction or connection timeouts.

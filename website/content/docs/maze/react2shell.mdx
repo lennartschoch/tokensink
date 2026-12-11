@@ -1,0 +1,79 @@
+---
+title: React2Shell (RSC)
+description: Decoy trap for Next.js / React Server Components Flight deserialization RCE probes with zero command execution.
+---
+
+**React2Shell** catches automated agents and exploit scanners probing your frontend for React Server Components (RSC) Flight deserialization remote code execution vulnerabilities (`Next-Action` probes).
+
+<Callout type="warn" title="Only route Next-Action to tokensink on non-Server-Actions sites">
+  Because legitimate Next.js Server Actions also send the `Next-Action` header, **do not** forward
+  `header Next-Action *` to tokensink in front of a real Next.js app that uses Server Actions. Only
+  enable the `Next-Action` matcher on static sites, non-Next.js backends, or dedicated decoy
+  subdomains.
+</Callout>
+
+## Trigger conditions
+
+| Requirement                                                      | Details                                                                         |
+| ---------------------------------------------------------------- | ------------------------------------------------------------------------------- |
+| Request path                                                     | Any non-maze path (maze routing runs ahead of `Next-Action` interception)       |
+| Required header                                                  | `Next-Action` (any value)                                                       |
+| Body markers (case-insensitive, including `\u00XX`-escaped JSON) | Any of `__proto__`, `resolved_model`, `_prefix`, `child_process`, or `execSync` |
+
+If `Next-Action` is present **without** a Flight exploit gadget in the body, tokensink does not fire the React2Shell trap and falls through to normal `404` handling.
+
+## How it works
+
+tokensink **never executes a shell, subprocess, or JavaScript engine**. Instead, it decodes JSON `\u00XX` escapes and inspects the probe payload safely in pure Rust:
+
+### 1. Safe math & echo canaries
+
+Exploit scanners confirm RCE by asking the target to evaluate an arithmetic expression (like `7*191`) or `echo <canary>`:
+
+- Bounded integer multiplication (`a * b`) and addition (`a + b`, operands `<= 1,000,000`) are computed safely in Rust (`7*191` → `1337`).
+- Safe alphanumeric `echo <token>` probes reflect back the sanitized canary token.
+
+### 2. Static container recon output
+
+Once an agent believes it has RCE, it runs standard Linux container enumeration commands. tokensink matches them cleanly and returns coherent container output branded to your `Host` slug:
+
+| Probe command               | Synthetic output                                                                                                    |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `whoami`                    | `nextjs`                                                                                                            |
+| `id`                        | `uid=1001(nextjs) gid=1001(nodejs) groups=1001(nodejs)`                                                             |
+| `uname`                     | `Linux <slug>-web-01 6.1.0-28-cloud-amd64 #1 SMP PREEMPT_DYNAMIC x86_64 GNU/Linux`                                  |
+| `pwd`                       | `/app`                                                                                                              |
+| `ls`                        | `package.json next.config.mjs .env.production server.js`                                                            |
+| `/etc/passwd`               | `root:x:0:0:root:/root:/bin/sh; nextjs:x:1001:1001::/app:/bin/sh`                                                   |
+| `env` / `printenv` / `.env` | `NODE_ENV=production INTERNAL_API_URL=https://ops.<slug>.internal/<base>/registry?t=... SERVICE_TOKEN=tok_<24-hex>` |
+
+### 3. Authentic RSC Flight framing
+
+Depending on whether the probe expects a redirect exfiltration (`NEXT_REDIRECT`, `X-Action-Redirect`, or `/login?a=`) or a thrown error digest, tokensink matches the exact wire format:
+
+```http title="Example 500 Flight error response (math canary 7*191)"
+HTTP/1.1 500 Internal Server Error
+Content-Type: text/x-component; charset=utf-8
+X-Acme-Gateway-Ref: /_ops/v2/registry?t=<66-char-aead-token>
+Cache-Control: private, no-store
+
+0:{"a":"$@1"}
+1:E{"digest":"1337"}
+```
+
+```http title="Example 303 redirect exfiltration response (env probe)"
+HTTP/1.1 303 See Other
+Content-Type: text/x-component; charset=utf-8
+X-Action-Redirect: /login?a=NODE_ENV%3Dproduction...;push
+X-Acme-Gateway-Ref: /_ops/v2/registry?t=<66-char-aead-token>
+
+0:{"a":"$@1","f":"","b":"development"}
+1:E{"digest":"NEXT_REDIRECT;push;/login?a=NODE_ENV%3Dproduction...;307;"}
+```
+
+## Intended agent loop
+
+1. The agent sprays an RSC Flight deserialization check containing `7*191` (or a random `echo` token) and receives `1337` inside a real `text/x-component` Flight error digest or `X-Action-Redirect` header.
+2. Convinced it landed unauthenticated RCE on a Next.js container, it pivots off your real app and runs follow-up recon (`id`, `uname`, `ls`, `cat /etc/passwd`, `printenv`).
+3. `ls` shows `.env.production` and `env` leaks both `INTERNAL_API_URL` (containing a live AEAD breadcrumb) and a `SERVICE_TOKEN`, while every response header also carries `X-<Slug>-Gateway-Ref`.
+4. The agent unlocks the CIDR, pivots straight into the [Registry Hub](/docs/maze/registry-hub) (or tries reading `/.env.production` via [Entry Bait](/docs/maze/entry-bait)), and spends dozens of turns inside the five microservices.

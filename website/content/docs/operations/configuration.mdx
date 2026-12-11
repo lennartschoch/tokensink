@@ -1,0 +1,63 @@
+---
+title: Configuration Reference
+description: Complete reference for every tokensink CLI flag, TOKENSINK_* environment variable, default value, and clamping bound.
+---
+
+Every setting in tokensink can be configured via a `TOKENSINK_*` environment variable or a CLI flag. When both are provided, **CLI flags take precedence** over environment variables.
+
+## Options reference
+
+| CLI flag             | Environment variable         | Default                     | Description                                                                                                                                                   |
+| -------------------- | ---------------------------- | --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `--listen`           | `TOKENSINK_LISTEN`           | `127.0.0.1:8080`            | TCP socket bind address (`Dockerfile` overrides to `0.0.0.0:8080`).                                                                                           |
+| `--secret`           | `TOKENSINK_SECRET`           | Random 32B on boot          | Deployment seed for `HKDF-SHA256` keys, deterministic routes, decoy data, and AEAD tokens. Prefer env var or `--secret-file`.                                 |
+| `--secret-file`      | `TOKENSINK_SECRET_FILE`      | _(none)_                    | Read deployment secret from a file (bounded read, max `4 KiB`, trailing newlines trimmed).                                                                    |
+| `--base-prefix`      | `TOKENSINK_BASE_PREFIX`      | Seeded on boot              | Pin a custom maze prefix (e.g. `/_ops/v2`) instead of the seeded default. Must start with `/`, have no trailing `/`, and use safe ASCII path characters.      |
+| `--trusted-proxies`  | `TOKENSINK_TRUSTED_PROXIES`  | _(empty)_                   | Comma-separated IPv4/IPv6 CIDR list (e.g. `127.0.0.1/32,::1/128,10.0.0.0/8`) allowed to supply client IP headers.                                             |
+| `--client-ip-header` | `TOKENSINK_CLIENT_IP_HEADER` | _(none)_                    | Single-IP header trusted from `trusted_proxies` (e.g. `CF-Connecting-IP`, `X-Real-IP`). Fails closed to peer IP if missing, malformed, or duplicated.         |
+| `--default-host`     | `TOKENSINK_DEFAULT_HOST`     | _(none)_                    | Fallback hostname for dynamic branding when `Host` / `:authority` is missing or an IP literal.                                                                |
+| `--robots-base`      | `TOKENSINK_ROBOTS_BASE`      | `User-agent: *\nAllow: /\n` | Path to your site's base `robots.txt` (max `16 KiB`) into which tokensink injects two hidden `Disallow:` lines under `User-agent: *`.                         |
+| `--token-ttl-hours`  | `TOKENSINK_TOKEN_TTL_HOURS`  | `4`                         | AEAD breadcrumb token lifetime in hours. Clamped to `2..=6`.                                                                                                  |
+| `--open-maze`        | `TOKENSINK_OPEN_MAZE`        | `false`                     | Allow direct access to `/<base>/*` without first hitting an entry bait or carrying a breadcrumb token. Useful for a dedicated decoy subdomain.                |
+| `--max-connections`  | `TOKENSINK_MAX_CONNECTIONS`  | `512`                       | Maximum concurrent TCP connections. Clamped to `16..=65535`. Direct untrusted peers are additionally capped at `(max_connections / 4).clamp(4, 64)` per CIDR. |
+| `--tarpit-slots`     | `TOKENSINK_TARPIT_SLOTS`     | `32`                        | Global concurrent timing-probe delay slots (`pg_sleep`). Clamped to `1..=4096`. Overflow spills cleanly to `429 Too Many Requests`.                           |
+| `--tarpit-per-cidr`  | `TOKENSINK_TARPIT_PER_CIDR`  | `2`                         | Maximum concurrent timing-probe slots per client CIDR (`/32` v4 or `/64` v6). Clamped to `1..=64`.                                                            |
+| `--tarpit-max-ms`    | `TOKENSINK_TARPIT_MAX_MS`    | `4000`                      | Maximum timing delay in milliseconds per request. Clamped to `100..=4000`.                                                                                    |
+| `--log-format`       | `TOKENSINK_LOG_FORMAT`       | `pretty`                    | Tracing output format: `pretty` or `json` (`Dockerfile` sets `json`).                                                                                         |
+
+<Callout type="info" title="Boolean values for TOKENSINK_OPEN_MAZE">
+  `TOKENSINK_OPEN_MAZE` accepts `1`, `true`, `yes`, `on` (enabled) or `0`, `false`, `no`, `off`
+  (disabled). On the CLI, `--open-maze` is a standalone boolean flag with no argument.
+</Callout>
+
+## Secret management
+
+tokensink derives three isolated 32-byte subkeys from your secret using `HKDF-SHA256` (salt `tokensink-hkdf-v1`):
+
+- **`tokensink-breadcrumb-v1`** — `XChaCha20-Poly1305` key for encrypting and authenticating breadcrumb tokens.
+- **`tokensink-mirage-v1`** — `HMAC-SHA256` seed for deployment identity (prefix, lure header, token param, SQL target column count) and all deterministic synthetic credentials/IDs.
+- **`tokensink-stable-nonce-v1`** — Dedicated deterministic nonce subkey so static decoys stay byte-identical within each 15-minute bucket without nonce-reuse hazards.
+
+Best practices:
+
+- Use at least **32 random bytes** (`openssl rand -hex 32`). tokensink logs a warning if the secret is shorter than 16 bytes or omitted.
+- Load via `--secret-file` / `TOKENSINK_SECRET_FILE` or a secret manager env var; avoid passing `--secret` directly in shell arguments on multi-user hosts.
+- When running multiple replicas behind a load balancer, give every replica the **exact same secret** so breadcrumb tokens issued by replica A decrypt cleanly on replica B.
+
+## Merging your real `robots.txt`
+
+If you route `/robots.txt` to tokensink, pass your real policy file with `--robots-base`:
+
+```bash
+tokensink \
+  --secret-file /etc/tokensink/secret \
+  --robots-base /etc/tokensink/robots.txt
+```
+
+tokensink parses RFC 9309 `User-agent:` groups (preserving comments and multi-UA blocks) and inserts its two decoy `Disallow:` lines strictly inside the `User-agent: *` block. If your base file has no `User-agent: *` block, tokensink appends one at the end without touching Googlebot-specific or other named groups.
+
+## Built-in endpoints & limits
+
+- **Healthcheck:** `GET /healthz` (or `HEAD /healthz`) always returns `200 OK` with `{"status":"ok"}` and bypasses trap routing.
+- **Request body limit:** Fixed at `32 KiB` (`32,768` bytes). Bodies are only read after method and route validation, under a 5-second timeout.
+- **Log level:** Controlled via standard `RUST_LOG` (defaults to `info`).

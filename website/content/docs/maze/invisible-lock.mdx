@@ -1,0 +1,74 @@
+---
+title: The Invisible Lock
+description: How tokensink hides the maze behind deployment-unique routes, XChaCha20-Poly1305 AEAD breadcrumbs, CIDR unlocking, and browser guards.
+---
+
+A good deception maze should be completely invisible to normal users, search engines, and blind URL brute-forcers — yet open seamlessly the moment an attacker follows a leaked clue.
+
+tokensink achieves this with four layered mechanisms driven entirely by `TOKENSINK_SECRET`.
+
+## 1. Deployment-unique identity
+
+On startup, tokensink expands `TOKENSINK_SECRET` with `HKDF-SHA256` (salt `tokensink-hkdf-v1`) into three 32-byte subkeys and derives a deterministic deployment fingerprint:
+
+| Property                | Derived pool / range                                                | Override        |
+| ----------------------- | ------------------------------------------------------------------- | --------------- |
+| Maze base prefix        | `/_ops/v2`, `/api/priv`, `/svc/internal`, `/_gw/v3`, `/internal/v2` | `--base-prefix` |
+| Lure header suffix      | `Schema-Ref`, `Gateway-Ref`, `Route-Manifest`, `Service-Index`      | _(derived)_     |
+| Breadcrumb query param  | `ref`, `cursor`, `t` (plus `lease` fallback)                        | _(derived)_     |
+| SQL target column count | `5` to `11` columns                                                 | _(derived)_     |
+| SQL error code prefix   | `QRY_<4 hex chars>`                                                 | _(derived)_     |
+
+Because every deployment gets its own combination of prefix, header name, query parameter, and SQL width, scanners cannot blocklist tokensink using static signatures from this repository.
+
+## 2. Host-dynamic branding
+
+Every trap reads the incoming HTTP/1 `Host` header (or HTTP/2 `:authority`, falling back to `--default-host` when missing or an IP literal) and extracts a clean domain slug:
+
+- `acme.com` and `app.acme.com` → `acme`
+- `api.shop.co.uk` → `shop` (handles two-part public suffixes like `.co.uk`, `.com.au`)
+
+That slug brands every decoy consistently across all five tracks:
+
+- Services: `svc-acme-auth`, `svc-acme-reports`, `svc-acme-graphql`, `svc-acme-webhooks`, `svc-acme-exports`
+- Internal hosts: `pg-billing-ro.acme.internal`, `git.acme.internal`, `opa-edge.acme.internal`
+- Custom headers: `X-Acme-Gateway-Ref`, `X-Acme-Auth-Epoch`, `X-Acme-Query-Dialect`, `X-Acme-Gql-Client`, `X-Acme-Delivery-Profile`, `X-Acme-Export-Lease`
+
+## 3. Encrypted AEAD breadcrumbs
+
+Every bait response embeds links carrying an opaque **66-character unpadded Base64url** `XChaCha20-Poly1305` AEAD token (24-byte nonce + 9-byte plaintext + 16-byte authentication tag = 49 bytes):
+
+```text
+Plaintext (9 bytes):
+┌────────────────────┬────────────────────┬───────────┐
+│ cohort_id (4 bytes)│ issued_min (4B BE) │ stage (1B)│
+└────────────────────┴────────────────────┴───────────┘
+```
+
+- **`cohort_id`** correlates all requests from the same trapped agent across tracks and logs, even if its IP changes between hops.
+- **`issued_min`** enforces a bounded token lifetime (`--token-ttl-hours`, default `4`, clamped `2..=6` hours, with 2 minutes of forward clock-skew tolerance).
+- **`stage`** tracks progression across pagination, leases, and token-exchange ceilings without needing a database.
+
+For static-looking entry files (`/.env`, `/.git/config`, `/.aws/credentials`, `/server-status`, `/debug/vars`, `/actuator/env`, `/api/config`), tokensink quantizes `issued_min` to **15-minute buckets** and derives the 24-byte AEAD nonce deterministically via a dedicated HKDF subkey (`tokensink-stable-nonce-v1`). Retrying `/.env` twice in a row returns **byte-identical** output, avoiding a classic honeypot tell while remaining cryptographically safe against nonce reuse.
+
+## 4. Hidden until unlocked (CIDR cache + anti-framing)
+
+When a request arrives at `/<base>/*`:
+
+1. **Anti-framing guard first:** If `Sec-Fetch-Site: cross-site` is present alongside any `Sec-Fetch-Dest` other than `document` (`image`, `iframe`, `empty`, `script`, `audio`, `video`, or absent), tokensink immediately returns `404` without unlocking anything. Third-party web pages cannot force a victim's browser to unlock the maze.
+2. **Token or unlocked CIDR check:** tokensink accepts the request if:
+   - The query string (or `Referer` header) contains a valid, unexpired AEAD breadcrumb token — which also records the client's normalized CIDR (`/32` IPv4 or `/64` IPv6) in a bounded in-memory cache (`16,384` entries max) so subsequent hops that drop `?t=` still work seamlessly; **or**
+   - The client CIDR is already present and unexpired in the unlocked cache (populated when they hit an entry bait or followed a breadcrumb); **or**
+   - `--open-maze` is enabled (intended for a dedicated honeypot subdomain).
+3. **Otherwise `404 Not Found`:** Direct guesses to `/_ops/v2/registry` from an untrapped IP get a plain `404`.
+
+## Stateless 4-tier caller progression
+
+Inside the maze, Auth, Reports, Webhooks, and Exports inspect request headers via `CallerTier` to reward agents that climb the authentication ladder — without storing sessions:
+
+| Tier                    | Trigger header / token                                                          | What changes across tracks                                                                                                   |
+| ----------------------- | ------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `Anon`                  | _(none)_                                                                        | Basic masked previews; webhooks held by egress ACL.                                                                          |
+| `Impersonated`          | `Bearer imp_ro_*` (from `/auth/impersonate`)                                    | Unlocks richer report fields; webhooks prompt for token exchange.                                                            |
+| `AuditExchanged`        | `Bearer exch_audit_ro_*` (from `/auth/token-exchange`)                          | Unlocks KMS ciphertext envelopes and audit partition IDs in Reports & Exports; webhooks advance to `staged_for_mesh_worker`. |
+| `LegacyJwtOrBreakglass` | Any 3-segment JWT (`>= 20` chars) or `X-<slug>-Key-Revision` / `X-Key-Revision` | Triggers plausible `kid_mismatch` / break-glass keyring diagnostics, sending the agent hunting for signing keys.             |

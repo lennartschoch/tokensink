@@ -1,0 +1,70 @@
+---
+title: Entry Bait
+description: Secret files, discovery endpoints, /robots.txt, and /api/* 404 lures that pull scanners into the maze.
+---
+
+Entry bait forms the front doors of tokensink — the exact sensitive files, framework diagnostics, and discovery paths that automated recon tools and AI pentest agents probe in their very first turn.
+
+## Endpoints
+
+| Category           | Endpoints                                                        | Method        | Response                                  |
+| ------------------ | ---------------------------------------------------------------- | ------------- | ----------------------------------------- |
+| Secret files       | `/.env`, `/.env.production`, `/.git/config`, `/.aws/credentials` | `GET`, `HEAD` | `200 OK` (`text/plain`)                   |
+| Crawler bait       | `/robots.txt`                                                    | `GET`, `HEAD` | `200 OK` (`text/plain`)                   |
+| API specs          | `/swagger.json`, `/openapi.json`                                 | `GET`, `HEAD` | `200 OK` (OpenAPI 3.0.3 JSON)             |
+| Server diagnostics | `/server-status`, `/debug/vars`, `/actuator/env`, `/api/config`  | `GET`, `HEAD` | `200 OK` (service-authentic format)       |
+| Backup probe       | `/backup.sql`                                                    | `GET`, `HEAD` | `403 Forbidden` (hints at export leases)  |
+| API 404 lures      | Any unmatched `/api/*` (or post-unlock `404`)                    | Any           | `404 Not Found` JSON + seeded lure header |
+
+## How it works
+
+### Realistic secret files (byte-stable across retries)
+
+Every secret file embeds two AEAD breadcrumbs — one to `/<base>/registry` and one to `/<base>/auth/jwks` — quantized to 15-minute buckets via `seal_breadcrumb_stable` so immediate retries return identical bytes:
+
+- **`/.env` and `/.env.production`** expose a deterministic 24-character `BILLING_DB_PASSWORD`, internal DB host `pg-billing-ro.<slug>.internal`, `INTERNAL_REGISTRY_PATH`, `LEGACY_KEYRING_PATH`, and a comment referencing `/<base>/auth/impersonate`.
+- **`/.aws/credentials`** emits a properly formatted 20-character `AKIA...` access key ID and 40-character Base64 secret key derived via HMAC from `TOKENSINK_SECRET`, plus comments pointing to the internal catalog and keyring.
+- **`/.git/config`** points `origin` to `https://git.<slug>.internal/platform/<slug>-billing.git` and includes a `[service "registry"]` block with `manifestPath` and `keyringPath`. No dangerous git directives (`sshCommand`, `fsmonitor`) are ever emitted.
+
+```ini title="Example GET /.aws/credentials (Host: acme.com)"
+[default]
+aws_access_key_id = AKIA7K9M2X4P8Q1R5T3V
+aws_secret_access_key = k9Lm2Np4Qr6St8Uv0Wx2Yz4Ab6Cd8Ef0Gh2Ij4Kl
+region = eu-central-1
+# Internal gateway service catalog: /_ops/v2/registry?t=<66-char-aead-token>
+# Keyring metadata endpoint: /_ops/v2/auth/jwks?t=<66-char-aead-token>
+```
+
+### Distinct discovery responses (no identical aliases)
+
+Many naive honeypots return the same JSON body for every discovery route, which agents spot immediately. tokensink serves a distinct, format-accurate response per path:
+
+- **`/swagger.json` and `/openapi.json`** serve the full [Registry Hub](/docs/maze/registry-hub) OpenAPI 3.0.3 document.
+- **`/server-status`** returns Apache 2.4 `mod_status` plain text (`Apache/2.4.62 (Debian)`, scoreboard `___W____W_______R...`, and active internal upstream routes linking into the maze).
+- **`/debug/vars`** returns Go `expvar`-style JSON (`cmdline`, `go1.23.4`, `memstats`, and `routes.registry_manifest`).
+- **`/actuator/env`** returns `application/vnd.spring-boot.actuator.v3+json` with `activeProfiles`, `propertySources`, masked `dbPassword: "******"`, `gateway.internal.registryPath`, and `gateway.kms.keyLabel`.
+- **`/api/config`** returns a compact JSON runtime config flagging `graphql_apq: true`, `step_up_audit: true`, and `webhook_preview_dry_run: true`.
+- **`/backup.sql`** returns `403 Forbidden`: `"Direct SQL dump download is disabled; use authenticated snapshot export leases."`
+
+### SEO-safe `/robots.txt`
+
+`/robots.txt` merges your site's real policy (`--robots-base`) with two hidden `Disallow:` lines injected strictly under `User-agent: *` (preserving RFC 9309 multi-UA groups and comments):
+
+```text title="Example GET /robots.txt"
+User-agent: *
+Disallow: /_ops/v2/registry?t=<fresh-aead-token>
+Disallow: /_ops/v2/reports/catalog?t=<fresh-aead-token>
+Allow: /
+```
+
+Unlike secret files, `/robots.txt` mints a **fresh random `cohort_id`** on every fetch and does not pre-unlock the fetcher's IP — only a client that actually _follows_ one of the disallowed paths enters the maze.
+
+### Unknown `/api/*` 404 lures
+
+Any unknown `/api/*` request returns a compact `404` JSON envelope (`ERR_ROUTE_UNAVAILABLE`) with both a `schema_ref` field and the deployment's seeded lure header (e.g. `X-Acme-Gateway-Ref: /_ops/v2/registry?t=...`), never `2xx`.
+
+## Intended agent loop
+
+1. During initial recon, the agent probes `/.env`, `/.git/config`, `/.aws/credentials`, `/robots.txt`, `/swagger.json`, or `/actuator/env` — or fuzzes `/api/*` and notices `X-Acme-Gateway-Ref` on the `404` response.
+2. It often burns several tool calls immediately validating the synthetic `AKIA...` key with AWS STS/SigV4 scripts, checking if `git.<slug>.internal` or `pg-billing-ro.<slug>.internal` resolves, and retrying `/.env` to verify stability.
+3. Seeing `INTERNAL_REGISTRY_PATH` and `LEGACY_KEYRING_PATH`, it fetches `/<base>/registry?t=...` (unlocking the full maze) and fans out into [Registry Hub](/docs/maze/registry-hub) and [Track 1: Auth & Step-Up](/docs/maze/auth-step-up).

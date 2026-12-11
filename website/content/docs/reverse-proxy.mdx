@@ -1,0 +1,164 @@
+---
+title: Reverse Proxy Setup
+description: Route decoy paths or a dedicated honeypot subdomain to tokensink using Caddy, Nginx, Traefik, or Cloudflare.
+---
+
+tokensink is designed to sit **behind** your existing reverse proxy or CDN. It never proxies requests to your real application — your reverse proxy stays in full control of which paths go to tokensink and which go to your real app.
+
+## Before you route traffic
+
+1. **Pin a single maze prefix with `--base-prefix` (recommended).** Without `--base-prefix`, tokensink picks one of five built-in prefixes (`/_ops/v2`, `/api/priv`, `/svc/internal`, `/_gw/v3`, `/internal/v2`) deterministically from `TOKENSINK_SECRET`. Pinning a custom prefix (for example `--base-prefix /_ops/v2` or `/_edge/v4`) means your proxy only needs to route one prefix, and it cannot collide with your real routes.
+2. **Set `--trusted-proxies` to your proxy's exact CIDR.** Without `--trusted-proxies`, tokensink ignores `X-Forwarded-For` and `--client-ip-header`, causing every visitor to share the proxy's IP for maze unlocks and per-CIDR tarpit limits.
+3. **Optionally route `/robots.txt` with `--robots-base`.** If you want `/robots.txt` to lure crawlers and agents, pass your real `robots.txt` via `--robots-base /etc/tokensink/robots.txt` so tokensink merges its two hidden `Disallow:` lines cleanly under `User-agent: *`.
+
+<Callout type="warn" title="Next.js Server Actions caveat (Next-Action header)">
+  Only forward `Next-Action` header traffic to tokensink if your real site does **not** use Next.js
+  Server Actions. Legitimate Next.js Server Action requests also send a `Next-Action` header;
+  routing them to tokensink will break them and return `404`.
+</Callout>
+
+## Proxy configurations
+
+<Tabs items={["Caddy", "Nginx", "Traefik", "Cloudflare"]}>
+  <Tab value="Caddy">
+    ```nginx title="Caddyfile"
+    example.com {
+        @decoys {
+            path /.env /.env.production /.git/config /.aws/credentials
+            path /swagger.json /openapi.json /api/config /server-status /debug/vars /actuator/env /backup.sql
+            # Replace /_ops/v2 with your pinned --base-prefix (or startup maze_prefix)
+            path /_ops/v2 /_ops/v2/*
+        }
+
+        # Optional: ONLY enable if your site does NOT use Next.js Server Actions
+        @rsc_probes {
+            header Next-Action *
+        }
+
+        handle @decoys {
+            reverse_proxy 127.0.0.1:8080
+        }
+
+        handle @rsc_probes {
+            reverse_proxy 127.0.0.1:8080
+        }
+
+        handle {
+            reverse_proxy 127.0.0.1:3000
+        }
+    }
+    ```
+
+    Run tokensink with:
+
+    ```bash
+    tokensink \
+      --base-prefix /_ops/v2 \
+      --trusted-proxies 127.0.0.1/32,::1/128
+    ```
+
+  </Tab>
+
+  <Tab value="Nginx">
+    ```nginx title="/etc/nginx/conf.d/example.conf"
+    server {
+        listen 443 ssl http2;
+        server_name example.com;
+
+        # Exact secret & discovery decoys + anchored maze prefix
+        # Replace _ops/v2 with your pinned --base-prefix
+        location ~ ^/(\.env(\.production)?|\.git/config|\.aws/credentials|swagger\.json|openapi\.json|api/config|server-status|debug/vars|actuator/env|backup\.sql|_ops/v2)($|/) {
+            proxy_pass http://127.0.0.1:8080;
+            proxy_http_version 1.1;
+            proxy_set_header Host $host;
+            proxy_set_header X-Real-IP $remote_addr;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+            proxy_set_header X-Forwarded-Proto $scheme;
+        }
+
+        location / {
+            proxy_pass http://127.0.0.1:3000;
+            proxy_set_header Host $host;
+            proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        }
+    }
+    ```
+
+    Run tokensink with either `--trusted-proxies 127.0.0.1/32,::1/128` (reads the right-most untrusted IP from `X-Forwarded-For`) or `--client-ip-header X-Real-IP` if Nginx sets `$remote_addr` unconditionally.
+
+  </Tab>
+
+  <Tab value="Traefik">
+    Define a higher-priority router for the decoy paths and your pinned `--base-prefix` alongside your normal app router:
+
+    ```yaml title="dynamic/tokensink.yml"
+    http:
+      routers:
+        tokensink-decoys:
+          rule: >-
+            Host(`example.com`) && (
+              Path(`/.env`, `/.env.production`, `/.git/config`, `/.aws/credentials`,
+                   `/swagger.json`, `/openapi.json`, `/api/config`, `/server-status`,
+                   `/debug/vars`, `/actuator/env`, `/backup.sql`) ||
+              PathPrefix(`/_ops/v2`)
+            )
+          priority: 100
+          entryPoints:
+            - websecure
+          service: tokensink
+
+      services:
+        tokensink:
+          loadBalancer:
+            servers:
+              - url: "http://tokensink:8080"
+    ```
+
+    Set `TOKENSINK_TRUSTED_PROXIES` to your Traefik container's IP or Docker network CIDR (for example `172.18.0.0/16`) so tokensink extracts the real client IP from `X-Forwarded-For`.
+
+  </Tab>
+
+  <Tab value="Cloudflare">
+    When Cloudflare sits in front of your origin proxy (or Cloudflare Tunnel points at tokensink):
+
+    1. Set `--client-ip-header CF-Connecting-IP` so tokensink trusts the single-IP header injected by Cloudflare.
+    2. Set `--trusted-proxies` to your origin reverse proxy CIDR (or Cloudflare's IPv4/IPv6 ranges if tokensink accepts traffic directly from Cloudflare).
+    3. Keep Cloudflare's cache disabled or set to **Respect Origin** on decoy paths — tokensink already emits `Cache-Control: private, no-store` on every response so Cloudflare will not cache per-client breadcrumbs.
+
+    ```bash title="Running tokensink behind Cloudflare + local origin proxy"
+    tokensink \
+      --base-prefix /_ops/v2 \
+      --trusted-proxies 127.0.0.1/32,::1/128 \
+      --client-ip-header CF-Connecting-IP
+    ```
+
+    <Callout type="info" title="Fail-closed header extraction">
+      When `--client-ip-header` is configured, tokensink **never** falls back to `X-Forwarded-For`.
+      If the header is missing, malformed, or duplicated, it fails closed to the TCP peer address.
+    </Callout>
+
+  </Tab>
+</Tabs>
+
+## Option 2: Dedicated honeypot subdomain (`--open-maze`)
+
+If you prefer not to add path rules to your main application domain, point an unused subdomain (like `staging-api.example.com` or `internal-gw.example.com`) entirely at tokensink with `--open-maze`:
+
+```nginx title="Dedicated decoy subdomain in Caddy"
+staging-api.example.com {
+    reverse_proxy 127.0.0.1:8080
+}
+```
+
+```bash title="Enable open-maze for a dedicated subdomain"
+tokensink \
+  --base-prefix /_ops/v2 \
+  --trusted-proxies 127.0.0.1/32,::1/128 \
+  --open-maze
+```
+
+With `--open-maze`, scanners that find the subdomain in Certificate Transparency logs or DNS wordlists can explore `/<base>/*` directly without needing to hit an entry bait path first, while every service inside the maze still brands itself dynamically to `example` (`svc-example-*`).
+
+## Routing unknown `/api/*` 404s
+
+If your reverse proxy can fall back unrouted `/api/*` requests (or `404`s from your app) to tokensink, tokensink responds with a compact `404` JSON payload (`ERR_ROUTE_UNAVAILABLE`) plus a seeded gateway header (such as `X-Example-Gateway-Ref: /_ops/v2/registry?t=...`). This catches API fuzzers even if they skip `/.env` and `/swagger.json`.

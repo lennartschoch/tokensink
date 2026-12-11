@@ -1,0 +1,42 @@
+/* The docs: Fumadocs' styles, kept out of the landing page's stylesheet. */
+@import "tailwindcss";
+@import "fumadocs-ui/css/black.css";
+@import "fumadocs-ui/css/preset.css";
+@import "../theme.css";
+
+@theme {
+  /* Align Fumadocs monochrome tokens with tokensink's paper/ink palette */
+  --color-fd-background: #ffffff;
+  --color-fd-foreground: #0b0b0c;
+  --color-fd-muted: #f5f5f6;
+  --color-fd-muted-foreground: #5a5d63;
+  --color-fd-card: #fafafa;
+  --color-fd-card-foreground: #0b0b0c;
+  --color-fd-primary: #0b0b0c;
+  --color-fd-primary-foreground: #ffffff;
+}
+
+.dark {
+  --color-fd-background: #0b0b0c;
+  --color-fd-foreground: #f4f4f5;
+  --color-fd-muted: #141416;
+  --color-fd-muted-foreground: #a9acb2;
+  --color-fd-popover: #111113;
+  --color-fd-popover-foreground: #f4f4f5;
+  --color-fd-card: #121214;
+  --color-fd-card-foreground: #f4f4f5;
+  --color-fd-border: rgba(255, 255, 255, 0.11);
+  --color-fd-primary: #ffffff;
+  --color-fd-primary-foreground: #0b0b0c;
+  --color-fd-secondary: #1a1a1d;
+  --color-fd-secondary-foreground: #f4f4f5;
+  --color-fd-accent: #1d1d21;
+  --color-fd-accent-foreground: #ffffff;
+}
+
+@layer base {
+  body:has(#nd-docs-layout) {
+    background-color: var(--color-fd-background);
+    color: var(--color-fd-foreground);
+  }
+}

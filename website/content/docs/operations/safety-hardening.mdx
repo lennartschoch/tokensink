@@ -1,0 +1,58 @@
+---
+title: Safety & Hardening
+description: Defensive invariants, anti-Slowloris and tarpit bounds, browser safety, and container hardening built into tokensink.
+---
+
+A honeypot must never become a liability for your own infrastructure, your users, or innocent third parties. tokensink enforces strict defensive boundaries at compile time, network level, and runtime.
+
+## Zero hack-back & zero collateral damage
+
+- **Strictly passive decoys:** tokensink never emits exploits, zip bombs, infinite chunked streams, malicious `.git/config` commands (`fsmonitor` / `sshCommand`), or client-harming payloads. Every trap response is bounded JSON or plain text.
+- **Zero outbound network traffic:** tokensink opens **no** outbound TCP/UDP sockets and performs no DNS lookups. Decoy webhook URLs, `.internal` hosts, and KMS ciphertexts are evaluated purely in memory.
+- **Mandatory safety headers on every response:** Every HTTP response — including `404`, `405`, `429`, and `500` errors — includes:
+  - `Cache-Control: private, no-store` (prevents CDNs and shared caches from leaking breadcrumbs)
+  - `X-Content-Type-Options: nosniff`
+  - `Content-Security-Policy: default-src 'none'`
+  - All `HEAD` requests strip response bodies everywhere.
+- **Reserved decoy namespaces only:**
+  - All internal infrastructure hostnames use the ICANN-reserved `.internal` TLD (`pg-billing-ro.<slug>.internal`, `git.<slug>.internal`).
+  - All external-looking customer emails use RFC 2606 reserved domains (`.example.com`, `.example.net`, `.example.org`) — never real public domains.
+  - All synthetic AWS KMS ARNs use dummy account ID `123456789012`.
+
+## DoS & Anti-Slowloris hardening
+
+Because tokensink is internet-facing (via your proxy) and intentionally attracts hostile scanners, every resource is strictly bounded:
+
+| Control                               | Bound / Default                                                                       | Purpose                                                                                                   |
+| ------------------------------------- | ------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------- |
+| Global TCP concurrency                | `--max-connections` (`512`, clamped `16..=65535`)                                     | Prevents file-descriptor exhaustion.                                                                      |
+| Per-peer cap (direct untrusted peers) | `(max_connections / 4).clamp(4, 64)` per CIDR                                         | Stops one direct client from starving the pool.                                                           |
+| HTTP/1 header read timeout            | `5s`                                                                                  | Stops Slowloris partial-header attacks.                                                                   |
+| Request body read timeout & cap       | `5s`, max `32 KiB`, read **after** routing/method checks                              | Prevents slow-POST and large-body memory abuse.                                                           |
+| Connection idle & max lifetime        | `15s` idle / `300s` max lifetime (`5s` graceful drain)                                | Recycles stalled keep-alive and HTTP/2 connections.                                                       |
+| HTTP/2 stream & header caps           | `32` concurrent streams, `16 KiB` header list, `64 KiB` send buffer                   | Bounds HTTP/2 rapid-reset and memory amplification.                                                       |
+| SQL evaluator budgets                 | `4 KiB` input, depth `32`, `1024` eval steps, `32` subquery rows, `4 KiB` text length | Prevents algorithmic complexity / regex-like CPU DoS (every `LIKE`/`ILIKE` step charges the tick budget). |
+| Unlocked CIDR cache                   | Bounded to `16,384` entries in memory                                                 | Constant, predictable RAM ceiling (~few MiB).                                                             |
+
+### Front-proxy-safe tarpit semaphore
+
+SQL timing probes (`pg_sleep(N)`) can otherwise tie up Nginx, Caddy, or Traefik upstream worker pools. tokensink bounds all delays through an async Tokio semaphore (`TarpitLimiter`):
+
+- Maximum **`32` global concurrent delayed requests** (`--tarpit-slots`, clamped `1..=4096`)
+- Maximum **`2` concurrent delayed requests per client CIDR** (`--tarpit-per-cidr`, clamped `1..=64`)
+- Maximum **`4000ms` delay** per request (`--tarpit-max-ms`, clamped `100..=4000`)
+
+When either semaphore is full, tokensink immediately fails fast with **`429 Too Many Requests`** (`{"error":"too many concurrent slow queries"}`) instead of queuing upstream workers.
+
+## Proxy & browser safety
+
+- **Fail-closed client IP extraction:** `X-Forwarded-For` and `--client-ip-header` are **ignored** unless the TCP peer matches `--trusted-proxies`. When `--client-ip-header` is set, missing, malformed, or duplicated headers fail closed to the TCP peer rather than falling back to `X-Forwarded-For`.
+- **Anti-framing (`Sec-Fetch-*`) guard:** Cross-site non-document browser loads (`Sec-Fetch-Site: cross-site` with any `Sec-Fetch-Dest` other than `document` — such as `image`, `iframe`, `empty`/`fetch`, `script`, `audio`, or `video`) are ignored so an attacker cannot embed `<img src="https://yoursite.com/.env">` on a third-party page to trick a user's browser into unlocking the maze.
+- **No accidental `h2c` upgrade abuse:** HTTP hygiene checks guard against malformed requests before dispatch.
+
+## Pure-Rust & container hardening
+
+- **Compile-time safety:** `#![forbid(unsafe_code)]`, with `unwrap_used`, `expect_used`, `panic`, `todo`, `unimplemented`, `exit`, and `await_holding_lock` denied in production code.
+- **Zero C dependencies:** Builds cleanly as a static musl binary (`-C target-feature=+crt-static`) with `lto = "thin"` and `panic = "abort"`.
+- **Minimal runtime image:** The official `Dockerfile` copies only the static binary into `FROM scratch`, running as unprivileged user `65532:65532` with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and a `64m` memory limit in `docker-compose.yml`.
+- **Secret redaction:** `SinkKeys` fields are private and `Config`'s `Debug` output always prints `<redacted (N bytes)>` rather than key material.

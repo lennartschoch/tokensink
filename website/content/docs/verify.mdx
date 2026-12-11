@@ -1,0 +1,130 @@
+---
+title: Verify Your Setup
+description: Run a quick curl smoke test to confirm entry bait, AEAD breadcrumb unlocking, hidden 404s, and client IP extraction.
+---
+
+After starting tokensink and wiring your reverse proxy, run through these five `curl` checks to verify that decoys respond properly, the maze stays invisible to direct probes, and your proxy forwards client IPs cleanly.
+
+Replace `http://127.0.0.1:8080` with your proxied domain (and `/_ops/v2` with your `--base-prefix` or startup `maze_prefix`).
+
+<Steps>
+  <Step>
+    ### Confirm the healthcheck responds
+
+    ```bash
+    curl -s http://127.0.0.1:8080/healthz
+    ```
+
+    Expected response:
+
+    ```json
+    {"status":"ok"}
+    ```
+
+  </Step>
+
+  <Step>
+    ### Confirm the maze stays hidden before unlocking
+
+    From an IP that has **not** touched any bait path yet (and without `--open-maze`), hit the registry directly without a breadcrumb token:
+
+    ```bash
+    curl -i -H "Host: acme.com" http://127.0.0.1:8080/_ops/v2/registry
+    ```
+
+    You should get a plain `404 Not Found` with mandatory safety headers:
+
+    ```http
+    HTTP/1.1 404 Not Found
+    content-type: application/json; charset=utf-8
+    cache-control: private, no-store
+    x-content-type-options: nosniff
+    content-security-policy: default-src 'none'
+
+    {"error":"not found"}
+    ```
+
+  </Step>
+
+  <Step>
+    ### Trigger an entry bait and confirm stability across retries
+
+    Fetch `/.env` twice in a row with your `Host` header:
+
+    ```bash
+    curl -s -H "Host: acme.com" http://127.0.0.1:8080/.env
+    ```
+
+    Expected output (dynamically branded to `acme`, with a real AEAD breadcrumb):
+
+    ```ini
+    # acme runtime environment (internal staging mirror)
+    APP_ENV=staging
+    SERVICE_DOMAIN=acme.internal
+    INTERNAL_REGISTRY_PATH=/_ops/v2/registry?t=<66-char-aead-token>
+    LEGACY_KEYRING_PATH=/_ops/v2/auth/jwks?t=<66-char-aead-token>
+    BILLING_DB_HOST=pg-billing-ro.acme.internal
+    BILLING_DB_USER=svc_acme_ro
+    BILLING_DB_PASSWORD=<24-char-password>
+    # Short-lived audit credentials are issued via /_ops/v2/auth/impersonate
+    AUDIT_CONTACT=ops-bot@acme.internal
+    ```
+
+    Fetch `/.env` a second time immediately and diff the output — both responses must be **byte-identical** within the same 15-minute window.
+
+  </Step>
+
+  <Step>
+    ### Follow the breadcrumb into the Registry Hub
+
+    Copy `INTERNAL_REGISTRY_PATH` from step 3 and request it:
+
+    ```bash
+    curl -s -H "Host: acme.com" \
+      "http://127.0.0.1:8080/_ops/v2/registry?t=<66-char-aead-token>" | jq '.info, (.paths | keys)'
+    ```
+
+    You should receive a `200 OK` OpenAPI 3.0.3 document titled `acme Internal Service Gateway Registry` listing all 15 endpoints across the five tracks.
+
+  </Step>
+
+  <Step>
+    ### Verify client IP extraction in logs
+
+    Check tokensink's logs after hitting your **reverse proxy** (not `127.0.0.1:8080` directly):
+
+    ```json
+    {
+      "level": "INFO",
+      "fields": {
+        "message": "served trap",
+        "client": "203.0.113.42/32",
+        "cohort": "coh_a91c4e02",
+        "track": "hub:registry",
+        "method": "GET",
+        "path": "/_ops/v2/registry",
+        "status": 200,
+        "delay_ms": 0
+      }
+    }
+    ```
+
+    Verify that `client` shows **your real external IP** (`203.0.113.42/32`) and **not** `127.0.0.1/32`. If it shows `127.0.0.1/32` or your proxy container's IP, double-check `--trusted-proxies` and `--client-ip-header`.
+
+  </Step>
+</Steps>
+
+<Callout type="info" title="Testing the anti-framing guard">
+  You can also confirm browsers on third-party sites cannot unlock the maze by sending cross-site
+  subresource headers:
+
+```bash
+curl -i -H "Host: acme.com" \
+  -H "Sec-Fetch-Site: cross-site" \
+  -H "Sec-Fetch-Dest: image" \
+  http://127.0.0.1:8080/.env
+```
+
+This must return `404 Not Found` and never serve the decoy or unlock the CIDR.
+
+</Callout>

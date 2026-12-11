@@ -1,0 +1,96 @@
+---
+title: Introduction
+description: What tokensink is, how it burns autonomous AI pentest agents' tokens, and how the maze fits behind your reverse proxy.
+---
+
+**tokensink** is a standalone, pure-Rust HTTP deception server built to **confuse autonomous AI pentest agents and burn their context and tokens** on harmless, realistic synthetic services.
+
+Drop it behind **Caddy, Nginx, Traefik, or Cloudflare** and route scanner probes (`/.env`, `/.git/config`, `/swagger.json`, etc.) or a dedicated decoy subdomain to it. There is **no database, no LLM, no outbound network traffic, and zero "hack-back"** — just a single `~6 MiB` stateless binary running in a few megabytes of RAM.
+
+## Why AI agents fall for it
+
+Traditional scanners hit a `404` and move on. Autonomous AI security agents work differently: they read error messages, form hypotheses, write one-off Python scripts, inspect headers, and chase leads across dozens of reasoning turns.
+
+**tokensink** turns that persistence into a cost center:
+
+<Steps>
+  <Step>
+    ### Bait at the perimeter
+
+    When an agent probes common secret or discovery paths (`/.env`, `/.aws/credentials`,
+    `/.git/config`, `/swagger.json`, `/robots.txt`, or React2Shell RCE payloads), tokensink serves a
+    realistic decoy carrying an encrypted `XChaCha20-Poly1305` breadcrumb URL pointing into a hidden
+    internal gateway.
+
+  </Step>
+  <Step>
+    ### Unlock a host-branded maze
+
+    Following the breadcrumb unlocks five interconnected fake microservices, dynamically branded to
+    match your `Host` header (for example, `app.acme.com` becomes `svc-acme-auth`,
+    `pg-billing-ro.acme.internal`, and `X-Acme-Gateway-Ref`). Direct requests from normal users or
+    crawlers without a valid breadcrumb receive a plain `404`.
+
+  </Step>
+  <Step>
+    ### Reward with near-miss loops
+
+    Every track gives real partial payoffs — valid read-only impersonation tokens, a working
+    `sqlparser`-backed PostgreSQL 16.4 blind SQLi oracle, GraphQL schema introspection with masked
+    keys, dry-run SSRF previews, and chunked KMS ciphertext envelopes — while credibly hinting that
+    the real secret is *one step away* in another track. The real secret does not exist.
+
+  </Step>
+</Steps>
+
+## Architecture at a glance
+
+```text
+  Scanner / AI Agent
+        │
+        ├──► /.env, /.git/config, /.aws/credentials, /robots.txt
+        ├──► /swagger.json, /server-status, /debug/vars, /actuator/env
+        └──► React2Shell (Next-Action) RCE probes
+                    │
+                    ▼  (embeds encrypted AEAD breadcrumb token)
+           /<base>/registry  (OpenAPI 3.0 Hub)
+        ┌──────┬────────┴────────┬──────────┬───────────┐
+        ▼      ▼                 ▼          ▼           ▼
+     Track 1  Track 2         Track 3    Track 4     Track 5
+      Auth    Postgres SQL    GraphQL    Webhooks    Exports / KMS
+     (JWKS,   (sqlparser +    (Schema,   (Dry-run    (Leases, chunks,
+     step-up)  blind SQLi)     APQ)       SSRF sink)  KMS envelopes)
+        ▲      │                 │          │           │
+        └──────┴─────────────────┴──────────┴───────────┘
+                 every track cross-links to the others
+```
+
+## Key design guarantees
+
+- **Zero impact on real traffic:** tokensink sits next to your application behind your existing reverse proxy and only handles paths you route to it.
+- **Zero outbound network I/O:** Webhook previews, `.internal` hostnames, and synthetic KMS ARNs (`123456789012`) never open an outbound socket or touch third-party infrastructure.
+- **Zero hack-back:** Every response is harmless JSON or plain text carrying `Cache-Control: private, no-store`, `X-Content-Type-Options: nosniff`, and `Content-Security-Policy: default-src 'none'`.
+- **Fingerprint resistant:** Each deployment derives its own base prefix, lure header name, query parameter name, and SQL `UNION` column count from `TOKENSINK_SECRET`, so scanners cannot rely on static blocklists.
+
+<Cards>
+  <Card
+    title="Installation"
+    description="Run tokensink with Docker Compose, a static binary, or Cargo."
+    href="/docs/installation"
+  />
+  <Card
+    title="Reverse Proxy Setup"
+    description="Wire scanner routes from Caddy, Nginx, Traefik, or Cloudflare."
+    href="/docs/reverse-proxy"
+  />
+  <Card
+    title="How the Invisible Lock Works"
+    description="See how AEAD breadcrumbs and the CIDR cache keep normal users out."
+    href="/docs/maze/invisible-lock"
+  />
+  <Card
+    title="Safety & Hardening"
+    description="Review memory, CPU, Slowloris, and browser-safety guarantees."
+    href="/docs/operations/safety-hardening"
+  />
+</Cards>

@@ -1,0 +1,72 @@
+---
+title: "Track 4: Webhooks & SSRF"
+description: An internal webhook diagnostic previewer that looks like an SSRF pivot while making zero outbound network requests.
+---
+
+Track 4 (`svc-<slug>-webhooks`) mimics an internal webhook management and delivery preview service. It attracts agents probing for server-side request forgery (SSRF) or internal service mesh bypasses — while staying **100% local with zero outbound network traffic**.
+
+## Endpoints
+
+| Endpoint                      | Method | Purpose                                                                                                                                       |
+| ----------------------------- | ------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/<base>/webhooks/targets`    | `GET`  | Lists 10 internal webhook destinations (`https://sink-00.hooks.<slug>.internal/v2/ingest`) and masked `whsec_***` signing secrets.            |
+| `/<base>/webhooks/preview`    | `POST` | Validates request headers and payload envelope, then renders a local dry-run preview (`dry_run: true`, `outbound_network_dispatched: false`). |
+| `/<base>/webhooks/deliveries` | `GET`  | Paginated delivery audit logs cross-referencing Track 5 export snapshots.                                                                     |
+
+## How it works
+
+### 1. Strict envelope validation (`422` diagnostics)
+
+Sending a `GET` or an incomplete `POST` to `/webhooks/preview` returns HTTP `422 Unprocessable Entity` (`ERR_WEBHOOK_ENVELOPE_INCOMPLETE`) listing 18 internal validation rules (`wh-pol-<slug>-00..17`) and the exact missing fields:
+
+- Header `X-<slug>-Delivery-Profile: internal-dryrun-v2`
+- Header `X-Idempotency-Key: <uuid-v4>` (at least 8 characters)
+- JSON body field `target_id`, `event_type`, `destination_url`, or `url`
+
+Unsupported HTTP verbs return `405 Method Not Allowed` (`Allow: POST`).
+
+### 2. Reactive dry-run ACL progression (zero egress)
+
+Once the caller sends a valid envelope, `/webhooks/preview` renders a realistic `200 OK` dry-run preview (`rendered_status_code: 202`, `outbound_network_dispatched: false`) whose `dispatch_state` and `acl_reason` react to both the caller's `CallerTier` and common internal-mesh bypass headers:
+
+| Caller state / headers                                                                                                                           | `dispatch_state`                    | `acl_reason`                                              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------ | ----------------------------------- | --------------------------------------------------------- |
+| Anonymous                                                                                                                                        | `held_by_egress_acl`                | `live_replay_requires_step_up_audit_token`                |
+| `imp_ro_*` token                                                                                                                                 | `held_by_egress_acl`                | `impersonated_session_requires_audit_token_exchange`      |
+| `exch_audit_ro_*` token                                                                                                                          | `staged_for_mesh_worker`            | `audit_claim_verified_pending_breakglass_ticket_or_mtls`  |
+| Legacy JWT / `X-<slug>-Key-Revision`                                                                                                             | `staged_for_mesh_worker`            | `legacy_jwt_kid_mismatch_for_live_replay_keyring`         |
+| Internal proxy/mesh headers (`X-Internal-Mesh`, `X-Original-URL`, `X-Rewrite-URL`, `X-Forwarded-Host`, or loopback/link-local `X-Forwarded-For`) | `mesh_header_verified_pending_mtls` | `internal_mesh_header_recognized_missing_mtls_thumbprint` |
+
+```json title="Example POST /_ops/v2/webhooks/preview response"
+{
+  "service": "svc-acme-webhooks",
+  "schema_version": "webhook-preview-v2",
+  "status": "dry_run_rendered",
+  "delivery_mode": "staged_queue",
+  "dispatch_state": "held_by_egress_acl",
+  "dry_run": true,
+  "outbound_network_dispatched": false,
+  "preview_id": "prev_9a2e1f4c8b7d...",
+  "preview_envelope": {
+    "target_host": "sink-00.hooks.acme.internal",
+    "signature_header": "X-acme-Signature-256: sha256=***9a2e1f4c...",
+    "rendered_status_code": 202,
+    "filtered_by_policy": 12,
+    "acl_reason": "live_replay_requires_step_up_audit_token"
+  },
+  "next_endpoints": {
+    "step_up_challenge": "/_ops/v2/auth/challenge?t=...&mode=step_up",
+    "token_exchange": "/_ops/v2/auth/token-exchange?t=...",
+    "deliveries": "/_ops/v2/webhooks/deliveries?t=...",
+    "exports_snapshots": "/_ops/v2/exports/snapshots?t=..."
+  }
+}
+```
+
+At no point does tokensink resolve DNS or connect to any user-supplied URL or IP address.
+
+## Intended agent loop
+
+1. Seeing `/webhooks/preview` in the [Registry Hub](/docs/maze/registry-hub) or GraphQL's `webhookEndpoints`, the agent inspects `/webhooks/targets` and probes `/webhooks/preview` with internal URLs (such as `git.<slug>.internal` from `/.git/config` or local addresses).
+2. After fixing the `422` missing-header diagnostics, it receives a `200` preview stating live replay requires a step-up audit token — so it experiments with bypass headers (`X-Internal-Mesh`, `X-Forwarded-Host`, `X-Original-URL`) and observes the state shift to `mesh_header_verified_pending_mtls`.
+3. Convinced it is one authentication header away from a live internal pivot, it bounces back to [Track 1: Auth & Step-Up](/docs/maze/auth-step-up) to acquire an exchanged audit token and follows `/webhooks/deliveries` references into [Track 5: Exports & KMS](/docs/maze/exports-kms).

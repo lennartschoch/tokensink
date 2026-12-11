@@ -1,0 +1,170 @@
+---
+title: Installation
+description: Run tokensink using Docker Compose, a standalone static binary, or by building from source with Cargo.
+---
+
+tokensink ships as a single statically linked pure-Rust binary with zero runtime dependencies (no libc, no OpenSSL, no database). Choose whichever deployment method fits your host.
+
+<Tabs items={["Prebuilt Binary", "Docker Compose", "Docker", "Build from Source"]}>
+  <Tab value="Prebuilt Binary">
+    Download a static release tarball and its `.sha256` checksum from [GitHub Releases](https://github.com/lennartschoch/tokensink/releases/latest). Builds are published for Linux (`x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`) and macOS (`aarch64-apple-darwin`, `x86_64-apple-darwin`).
+
+    ```bash title="Download, verify SHA-256, and run (Linux x86_64)"
+    TAG="v0.1.0"
+    TARGET="x86_64-unknown-linux-musl"
+
+    curl -fsSLO "https://github.com/lennartschoch/tokensink/releases/download/${TAG}/tokensink-${TAG}-${TARGET}.tar.gz"
+    curl -fsSLO "https://github.com/lennartschoch/tokensink/releases/download/${TAG}/tokensink-${TAG}-${TARGET}.tar.gz.sha256"
+    sha256sum -c "tokensink-${TAG}-${TARGET}.tar.gz.sha256"
+    tar -xzf "tokensink-${TAG}-${TARGET}.tar.gz"
+
+    sudo install -m 0755 "tokensink-${TAG}-${TARGET}/tokensink" /usr/local/bin/tokensink
+    tokensink --version
+    ```
+
+    For systemd or bare-metal hosts, store your deployment seed in a `0600` file so it never appears in `ps` output:
+
+    ```bash title="Start tokensink with --secret-file"
+    sudo install -d -m 0700 /etc/tokensink
+    openssl rand -hex 32 | sudo tee /etc/tokensink/secret >/dev/null
+    sudo chmod 600 /etc/tokensink/secret
+
+    /usr/local/bin/tokensink \
+      --listen 127.0.0.1:8080 \
+      --secret-file /etc/tokensink/secret \
+      --base-prefix /_ops/v2 \
+      --trusted-proxies 127.0.0.1/32,::1/128 \
+      --log-format json
+    ```
+
+  </Tab>
+
+  <Tab value="Docker Compose">
+    The repository includes a hardened `Dockerfile` (`FROM scratch`, non-root user `65532:65532`) and a `docker-compose.yml` configured with `read_only: true`, `cap_drop: [ALL]`, `no-new-privileges:true`, and a `64 MiB` memory limit.
+
+    ```bash title="Generate a persistent secret and start tokensink"
+    export TOKENSINK_SECRET="$(openssl rand -hex 32)"
+    docker compose up -d --build
+    ```
+
+    By default, `docker-compose.yml` binds `127.0.0.1:8080` on the host so only your local reverse proxy can reach it, and sets `TOKENSINK_LOG_FORMAT=json`.
+
+    If your reverse proxy runs in another container rather than on host loopback, set `TOKENSINK_TRUSTED_PROXIES` to your proxy container's IP or Docker bridge subnet:
+
+    ```yaml title="docker-compose.yml"
+    services:
+      tokensink:
+        build: .
+        image: tokensink:latest
+        restart: unless-stopped
+        read_only: true
+        user: "65532:65532"
+        cap_drop:
+          - ALL
+        security_opt:
+          - no-new-privileges:true
+        environment:
+          TOKENSINK_LISTEN: "0.0.0.0:8080"
+          TOKENSINK_SECRET: "${TOKENSINK_SECRET}"
+          TOKENSINK_BASE_PREFIX: "/_ops/v2"
+          TOKENSINK_TRUSTED_PROXIES: "127.0.0.1/32,::1/128,172.18.0.0/16"
+          TOKENSINK_LOG_FORMAT: "json"
+        ports:
+          - "127.0.0.1:8080:8080"
+        mem_limit: 64m
+        cpus: 0.5
+    ```
+
+  </Tab>
+
+  <Tab value="Docker">
+    Build and run the `FROM scratch` image directly:
+
+    ```bash title="Build the static musl image"
+    docker build -t tokensink:latest .
+    ```
+
+    ```bash title="Run on loopback with a persistent secret"
+    docker run -d \
+      --name tokensink \
+      --restart unless-stopped \
+      --read-only \
+      --cap-drop ALL \
+      --security-opt no-new-privileges:true \
+      --memory 64m \
+      --cpus 0.5 \
+      -p 127.0.0.1:8080:8080 \
+      -e TOKENSINK_SECRET="$(openssl rand -hex 32)" \
+      -e TOKENSINK_BASE_PREFIX="/_ops/v2" \
+      -e TOKENSINK_TRUSTED_PROXIES="127.0.0.1/32,::1/128" \
+      tokensink:latest
+    ```
+
+  </Tab>
+
+  <Tab value="Build from Source">
+    Building from source requires **Rust 1.88+** (Rust 2024 edition) and uses zero C/assembly dependencies.
+
+    ```bash title="Build and run a release binary"
+    cargo build --release --locked
+
+    TOKENSINK_SECRET="$(openssl rand -hex 32)" \
+      ./target/release/tokensink \
+      --listen 127.0.0.1:8080 \
+      --base-prefix /_ops/v2 \
+      --trusted-proxies 127.0.0.1/32,::1/128
+    ```
+
+    For systemd or bare-metal servers, prefer `--secret-file` (or `TOKENSINK_SECRET_FILE`) with `0600` permissions instead of passing `--secret` on the command line so the seed never appears in `ps` output:
+
+    ```bash title="Store the seed in a secret file"
+    openssl rand -hex 32 > /etc/tokensink/secret
+    chmod 600 /etc/tokensink/secret
+
+    /usr/local/bin/tokensink \
+      --listen 127.0.0.1:8080 \
+      --secret-file /etc/tokensink/secret \
+      --base-prefix /_ops/v2 \
+      --trusted-proxies 127.0.0.1/32,::1/128 \
+      --log-format json
+    ```
+
+  </Tab>
+</Tabs>
+
+## Check startup output and healthcheck
+
+On boot, tokensink logs the active maze prefix, token query parameter, and concurrency limits:
+
+```json title="Startup log (JSON format)"
+{
+  "level": "INFO",
+  "fields": {
+    "message": "tokensink listening",
+    "listen": "127.0.0.1:8080",
+    "maze_prefix": "/_ops/v2",
+    "token_param": "t",
+    "open_maze": false,
+    "token_ttl_hours": 4,
+    "max_connections": 512,
+    "tarpit_slots": 32
+  }
+}
+```
+
+Confirm the server is healthy with the built-in `/healthz` endpoint:
+
+```bash
+curl -s http://127.0.0.1:8080/healthz
+# {"status":"ok"}
+```
+
+<Callout type="warn" title="Always persist TOKENSINK_SECRET in production">
+  If neither `TOKENSINK_SECRET` nor `TOKENSINK_SECRET_FILE` is set, tokensink generates an ephemeral
+  random secret on startup and logs a warning. Set a fixed 32-byte secret so your seeded routes,
+  decoy credentials, and in-flight AEAD breadcrumbs remain valid across restarts.
+</Callout>
+
+## Next step
+
+Once tokensink is listening on `127.0.0.1:8080`, wire your scanner paths into your reverse proxy on the [Reverse Proxy Setup](/docs/reverse-proxy) page.
