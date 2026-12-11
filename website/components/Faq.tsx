@@ -1,6 +1,5 @@
-import { faqs, links } from "@/lib/content";
+import { faqs } from "@/lib/content";
 import { Accordion } from "./Accordion";
-import { SiteLink } from "./SiteLink";
 
 export function Faq() {
   return (
@@ -20,12 +19,6 @@ export function Faq() {
           <p className="text-[17px] text-mist">
             The short version. The docs go deeper on setup, fingerprinting and every trap.
           </p>
-          <SiteLink
-            href={`${links.docs}/faq`}
-            className="text-sm text-paper underline underline-offset-4 hover:text-mist"
-          >
-            Read the full FAQ →
-          </SiteLink>
         </div>
         <Accordion items={faqs.map((f) => ({ title: f.question, body: f.answer }))} />
       </div>

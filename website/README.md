@@ -35,6 +35,7 @@ components/         landing page sections and UI primitives
   Faq               questions and answers (also published as FAQPage structured data)
   Accordion         collapsible rows, used by the traps and the FAQ
   Brand / Button    wordmark and button primitives
+  DarkNav           persistent sticky nav (Docs + GitHub) shown across the dark section
   Footer / icons    footer and inline SVG marks
   ScrollGuide       in-page link glide and "scroll" hint
   SiteLink          links that work under the GitHub Pages base path

@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { DarkNav } from "@/components/DarkNav";
 import { Faq } from "@/components/Faq";
 import { Film } from "@/components/Film";
 import { Footer } from "@/components/Footer";
@@ -63,6 +64,7 @@ export default function Home() {
           __html: JSON.stringify(structuredData).replace(/</g, "\\u003c"),
         }}
       />
+      <DarkNav />
       <main>
         <Hero />
         <Film />

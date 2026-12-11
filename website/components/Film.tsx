@@ -127,12 +127,12 @@ export function Film() {
           />
         </div>
 
-        {/* desktop: the film fills the screen behind the text; phones: a strip pinned to the top */}
+        {/* desktop: the film fills the screen behind the text; phones: a strip pinned below DarkNav */}
         <figure
           hidden={!webgl}
-          className="sticky top-0 z-1 m-0 border-b border-line bg-ink py-2 max-lg:order-first lg:col-span-full lg:row-span-2 lg:row-start-1 lg:mx-[calc(50%-50vw)] lg:h-screen lg:border-0 lg:bg-transparent lg:py-0 lg:z-0"
+          className="sticky top-[58px] z-1 m-0 border-b border-line bg-ink py-2 max-lg:order-first lg:top-0 lg:col-span-full lg:row-span-2 lg:row-start-1 lg:mx-[calc(50%-50vw)] lg:h-screen lg:border-0 lg:bg-transparent lg:py-0 lg:z-0"
         >
-          <div ref={host} aria-hidden="true" className="relative h-[40vh] w-full lg:h-full">
+          <div ref={host} aria-hidden="true" className="relative h-[34vh] w-full lg:h-full">
             {["01", "02", "03", "04", "05"].map((n) => (
               <span
                 key={n}
