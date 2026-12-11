@@ -1,16 +1,16 @@
-# Automated Conventional Commits versioning & GitHub Releases via release-plz.
+# Automated Conventional Commits versioning & GitHub Releases via release-please.
+# Uses only the GitHub API (no libgit2), so it works seamlessly with SHA-256 Git repositories.
 #
 # One-time setup:
 #   Repository Settings -> Actions -> General -> Workflow permissions:
 #   Enable "Allow GitHub Actions to create and approve pull requests".
 #
 # How it works:
-#   1. On the first push to main (with Cargo.toml at 0.1.0 and no v0.1.0 tag yet),
-#      release-plz tags v0.1.0, creates the GitHub Release, and attaches prebuilt binaries.
-#   2. After that, pushing Conventional Commits (feat:, fix:, perf:, revert:, or feat!:)
-#      opens/updates a Release PR bumping Cargo.toml, Cargo.lock, and CHANGELOG.md.
-#   3. Merging the Release PR tags the new version, publishes the GitHub Release,
-#      and builds + uploads static binaries for Linux and macOS.
+#   1. Pushing Conventional Commits (feat:, fix:, perf:, revert:, or feat!:) to main
+#      opens/updates a Release PR bumping Cargo.toml, Cargo.lock, .release-please-manifest.json,
+#      and CHANGELOG.md.
+#   2. Merging the Release PR creates the vX.Y.Z Git tag + GitHub Release and triggers
+#      the 4-target static binary build + SHA-256 checksum upload matrix.
 name: Release
 
 on:
@@ -25,56 +25,29 @@ permissions:
   pull-requests: write
 
 concurrency:
-  group: release-plz-${{ github.ref }}
+  group: release-please-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:
-  release-plz:
+  release-please:
     name: Version & release
     runs-on: ubuntu-latest
     outputs:
-      releases_created: ${{ steps.release.outputs.releases_created }}
-      tag: ${{ steps.meta.outputs.tag }}
-      version: ${{ steps.meta.outputs.version }}
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag: ${{ steps.release.outputs.tag_name }}
     steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@stable
-
-      - name: Create tag & GitHub Release if version is untagged
+      - name: Run release-please
         id: release
-        uses: release-plz/action@v0.5
+        uses: googleapis/release-please-action@v4
         with:
-          command: release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Extract created release metadata
-        id: meta
-        if: steps.release.outputs.releases_created == 'true'
-        env:
-          RELEASES: ${{ steps.release.outputs.releases }}
-        run: |
-          tag="$(jq -r '.[0].tag' <<< "$RELEASES")"
-          version="$(jq -r '.[0].version' <<< "$RELEASES")"
-          echo "tag=$tag" >> "$GITHUB_OUTPUT"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Open or update Release PR
-        if: steps.release.outputs.releases_created == 'false'
-        uses: release-plz/action@v0.5
-        with:
-          command: release-pr
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          token: ${{ secrets.GITHUB_TOKEN }}
+          config-file: release-please-config.json
+          manifest-file: .release-please-manifest.json
 
   build-binaries:
     name: Build & upload (${{ matrix.target }})
-    needs: release-plz
-    if: ${{ needs.release-plz.outputs.releases_created == 'true' }}
+    needs: release-please
+    if: ${{ needs.release-please.outputs.release_created == 'true' }}
     runs-on: ${{ matrix.os }}
     permissions:
       contents: write
@@ -97,7 +70,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
         with:
-          ref: ${{ needs.release-plz.outputs.tag }}
+          ref: ${{ needs.release-please.outputs.tag }}
 
       - name: Install musl-tools (Linux)
         if: runner.os == 'Linux'
@@ -118,7 +91,7 @@ jobs:
 
       - name: Package tarball & SHA-256 checksum
         env:
-          TAG: ${{ needs.release-plz.outputs.tag }}
+          TAG: ${{ needs.release-please.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           stage="tokensink-${TAG}-${TARGET}"
@@ -135,7 +108,7 @@ jobs:
       - name: Upload assets to GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ needs.release-plz.outputs.tag }}
+          TAG: ${{ needs.release-please.outputs.tag }}
           TARGET: ${{ matrix.target }}
         run: |
           archive="tokensink-${TAG}-${TARGET}.tar.gz"
